@@ -159,6 +159,17 @@ test('sanitizes remote RPC errors, dropping message and data', async (t) => {
   assert.equal(peer.closed, false);
 });
 
+test('keeps only a bounded machine reason from a remote RPC error', async (t) => {
+  const { peer, input, frames } = manual(t);
+  const reasons = [];
+  for (const data of [{ input_error_code: 'input_too_large', max_chars: 1048576 }, { input_error_code: 'SECRET value' }, 'input_too_large']) {
+    const pending = peer.request('x', {}).catch(error => reasons.push(error.rpcReason));
+    input.write(JSON.stringify({ jsonrpc: '2.0', id: frames.at(-1).id, error: { code: -32602, message: 'SECRET', data } }) + '\n');
+    await pending;
+  }
+  assert.deepEqual(reasons, ['input_too_large', undefined, undefined]);
+});
+
 test('timeout cleans pending state and signal listeners; late reply is ignored', async (t) => {
   const { peer, input, frames } = manual(t);
   const controller = new AbortController();

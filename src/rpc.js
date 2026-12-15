@@ -273,6 +273,9 @@ export class JsonRpcPeer {
     if (hasError) {
       const error = failure('INVALID_RESPONSE');
       error.rpcCode = message.error.code;
+      // Keep only the CLI's bounded machine reason; never forward free-form provider error text.
+      const reason = message.error.data?.input_error_code;
+      if (typeof reason === 'string' && /^[a-z_]{1,64}$/u.test(reason)) error.rpcReason = reason;
       pending.settle(error);
     } else {
       pending.settle(null, message.result);

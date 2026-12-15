@@ -34,6 +34,15 @@ export function permissionOutcome(params, handlers = {}) {
   return reject ? { outcome: { outcome: 'selected', optionId: reject.optionId } } : { outcome: { outcome: 'cancelled' } };
 }
 
+/** The pinned `acp serve` command line. Every `-c` override must be a key this CLI accepts. */
+export function acpServeArgs(launch = {}) {
+  const variant = launch.variant === 'max'
+    ? ['-c', 'model_backend_variant="max"', '-c', `model=${JSON.stringify(launch.model)}`] : [];
+  return [...variant, '-c', 'default_permissions=":read-only"', '-c', 'approval_policy="on-request"',
+    '-c', 'features.memories=false', '-c', 'memories.generate_memories=false', '-c', 'memories.use_memories=false',
+    ...NATIVE_FEATURES_OFF.flatMap(feature => ['--disable', feature]), 'acp', 'serve', ...DISALLOWED_TOOLS.flatMap(tool => ['--disallowed-tool', tool])];
+}
+
 export class AcpConnection {
   constructor(child, options, handlers = {}) {
     this.child = child;
@@ -59,11 +68,7 @@ export class AcpConnection {
     if (launch.variant !== undefined && (launch.variant !== 'max' || !boundedString(launch.model, 256))) {
       throw failure('Invalid TRAE backend variant request.', 'INVALID_REQUEST');
     }
-    const variant = launch.variant === 'max'
-      ? ['-c', 'model_backend_variant="max"', '-c', `model=${JSON.stringify(launch.model)}`] : [];
-    const args = [...variant, '-c', 'default_permissions=":read-only"', '-c', 'approval_policy="on-request"',
-      '-c', 'features.memories=false', '-c', 'memories.generate_memories=false', '-c', 'memories.use_memories=false',
-      ...NATIVE_FEATURES_OFF.flatMap(feature => ['--disable', feature]), 'acp', 'serve', ...DISALLOWED_TOOLS.flatMap(tool => ['--disallowed-tool', tool])];
+    const args = acpServeArgs(launch);
     const connection = new AcpConnection(launchCli(file, options, args), options, handlers);
     try {
       connection.initialize = await connection.peer.request('initialize', {

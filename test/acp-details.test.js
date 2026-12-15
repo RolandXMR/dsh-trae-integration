@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { PassThrough } from 'node:stream';
 import { EventEmitter } from 'node:events';
-import { AcpConnection, DISALLOWED_TOOLS, NATIVE_FEATURES_OFF, inspectModelDetails, modelRoster, permissionOutcome, projectModelDetails } from '../src/acp.js';
+import { AcpConnection, DISALLOWED_TOOLS, acpServeArgs, NATIVE_FEATURES_OFF, inspectModelDetails, modelRoster, permissionOutcome, projectModelDetails } from '../src/acp.js';
 import { JsonRpcPeer } from '../src/rpc.js';
 
 const entry = (value, meta) => ({ value, name: `Model ${value}`, ...(meta ? { _meta: { trae: meta, private: 'SECRET' } } : {}) });
@@ -182,4 +182,14 @@ test('native execution surface is closed at the CLI: shell-capable code-mode too
   for (const tool of ['Monitor', 'CronCreate']) assert.ok(DISALLOWED_TOOLS.includes(tool), tool);
   for (const feature of ['shell_tool', 'unified_exec', 'multi_agent', 'browser_use', 'computer_use']) assert.ok(NATIVE_FEATURES_OFF.includes(feature), feature);
   assert.ok(!NATIVE_FEATURES_OFF.includes('code_mode_host') && !DISALLOWED_TOOLS.includes('exec'), 'exec is the only route to deferred DSH MCP tools');
+});
+
+test('acp serve pins only accepted global overrides before the subcommand', () => {
+  const args = acpServeArgs();
+  // TRAE CLI 0.221.0 ignores `code_mode.*` session flags and announces that as visible agent text.
+  assert.ok(!args.some(item => item.startsWith('code_mode.')));
+  const overrides = args.flatMap((item, index) => (args[index - 1] === '-c' ? [index] : []));
+  assert.ok(overrides.every(index => index < args.indexOf('acp')), 'global -c precedes the subcommand');
+  const max = acpServeArgs({ variant: 'max', model: 'GPT-6.1-Sol' });
+  assert.deepEqual(max.slice(0, 4), ['-c', 'model_backend_variant="max"', '-c', 'model="GPT-6.1-Sol"']);
 });

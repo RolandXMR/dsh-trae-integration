@@ -1,6 +1,6 @@
 {
   "name": "dsh-trae-integration",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "TRAE CN enterprise browser login and account-discovered models for DSH through the official ACP agent bridge.",
   "type": "module",
   "license": "MIT",

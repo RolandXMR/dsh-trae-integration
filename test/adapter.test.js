@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createAdapterClass, transcript } from '../src/adapter.js';
+import { TRAE_MAX_INPUT_CHARS, createAdapterClass, transcript } from '../src/adapter.js';
 import { permissionOutcome } from '../src/acp.js';
 import { PROVIDER, resolveOptions } from '../src/options.js';
 
@@ -28,15 +28,15 @@ function fixture({ noGrant = false, modelEmpty = false, promptReject } = {}) {
     makeBridge: (tools, onCall) => (bridge = new Bridge(tools, onCall)),
     open: async (_file, _options, handlers) => {
       const connection = { handlers, initialize: { agentCapabilities: { mcpCapabilities: { http: true } } }, closed: false,
-        async newSession() { return { sessionId: `native-${connections.length}`, configOptions: [{ id: 'actual-model', category: 'model', type: 'select', currentValue: 'assigned', options: modelEmpty ? [] : [{ value: 'assigned', name: 'Assigned model' }] }] }; },
+        async newSession(_cwd, mcpServers) { connection.mcpServers = mcpServers; return { sessionId: `native-${connections.length}`, configOptions: [{ id: 'actual-model', category: 'model', type: 'select', currentValue: 'assigned', options: modelEmpty ? [] : [{ value: 'assigned', name: 'Assigned model' }] }] }; },
         close(error) { this.closed = true; handlers.closed?.(error); },
-        peer: { notify(method, params) { connection.cancel = { method, params }; }, request(method, params) {
+        peer: { notify(method, params) { connection.cancel = { method, params }; }, request(method, params, requestOptions) {
           if (method === 'session/set_config_option') {
             connection.selections ??= []; connection.selections.push(params);
             return Promise.resolve({ configOptions: [{ id: 'actual-model', category: 'model', type: 'select', currentValue: params.value, options: [{ value: 'assigned', name: 'Assigned model' }] }] });
           }
           if (method !== 'session/prompt') throw new Error(`Unexpected ${method}`);
-          connection.promptParams = params;
+          connection.promptParams = params; connection.promptOptions = requestOptions;
           return new Promise((resolve, reject) => { connection.finish = resolve; connection.reject = reject; if (promptReject) reject(promptReject); });
         } },
         emit(text, type = 'agent_message_chunk') { handlers.notification('session/update', { sessionId: `native-${connections.indexOf(connection) + 1}`, update: { sessionUpdate: type, content: { type: 'text', text } } }); },
@@ -149,6 +149,45 @@ test('missing live parked run refuses tool continuation after restart', async ()
   const chunks = await collect(f.adapter.stream(callOptions({ messages: [user('before'), assistant([{ type: 'tool-call', id: 'old', name: 'read', arguments: '{}' }]), { role: 'tool', toolCallId: 'old', content: [] }] })));
   assert.equal(chunks.at(-1).reason.failure.code, 'INVALID_REPLAY_STATE'); assert.equal(f.connections.length, 0);
 });
+test('a parked run closed by native cancellation reports its cause once, without replay', async () => {
+  const f = fixture(); const request = callOptions({ tools: [{ name: 'read', description: 'read', parameters: {} }] });
+  const { stream, first, connection } = await started(f, request); f.bridge.call();
+  const chunks = [(await first).value, ...await collect(stream)]; const blocks = chunks.filter(item => item.type === 'block-end').map(item => item.block);
+  // Native code mode terminated its cell while DSH was still running the tool: the bridge reports the disconnect.
+  f.adapter.runs.get('session-1').close(Object.assign(new Error('TRAE cancelled a pending DSH tool call before its result arrived.'), { code: 'TRANSPORT' }));
+  assert.equal(connection.closed, true); assert.equal(f.adapter.runs.size, 0);
+  const resume = callOptions({ tools: request.tools, messages: [...request.messages, assistant(blocks), { role: 'tool', toolCallId: 'call-0', content: [] }] });
+  const failed = (await collect(f.adapter.stream(resume))).at(-1).reason.failure;
+  assert.equal(failed.code, 'INVALID_REPLAY_STATE'); assert.match(failed.message, /no longer live \(TRAE cancelled a pending DSH tool call before its result arrived\)/u);
+  assert.equal(f.adapter.lostRuns.size, 0); assert.equal(f.connections.length, 1); assert.equal(f.bridge.results, undefined);
+  const again = (await collect(f.adapter.stream(resume))).at(-1).reason.failure.message;
+  assert.doesNotMatch(again, /\(/u);
+});
+test('a long agentic turn is not cut by an absolute native prompt timeout; a failed continuation explains the retry', async () => {
+  const f = fixture(); const request = callOptions({ tools: [{ name: 'read', description: 'read', parameters: {} }] });
+  const { stream, first, connection } = await started(f, request); f.bridge.call();
+  // Per-step stream and parked timers bound the run; the whole multi-step prompt has no 10-minute cap.
+  assert.equal(connection.promptOptions.timeoutMs, 2_147_483_647);
+  const chunks = [(await first).value, ...await collect(stream)]; const blocks = chunks.filter(item => item.type === 'block-end').map(item => item.block);
+  const resume = callOptions({ tools: request.tools, messages: [...request.messages, assistant(blocks), { role: 'tool', toolCallId: 'call-0', content: [] }] });
+  const next = f.adapter.stream(resume); const resumed = next.next(); await tick();
+  connection.reject(Object.assign(new Error('TRAE CLI process exited.'), { code: 'STREAM_CLOSED' }));
+  const failed = [(await resumed).value, ...await collect(next)].at(-1).reason.failure;
+  assert.equal(failed.code, 'STREAM_CLOSED'); assert.equal(f.adapter.runs.size, 0);
+  // DSH's automatic retry of the same step finds no run and now names the real cause instead of a bare refusal.
+  const retry = (await collect(f.adapter.stream(resume))).at(-1).reason.failure;
+  assert.equal(retry.code, 'INVALID_REPLAY_STATE'); assert.match(retry.message, /no longer live \(TRAE CLI process exited\)/u);
+  assert.equal(f.connections.length, 1);
+});
+test('a resumed run that completes normally records no lost cause', async () => {
+  const f = fixture(); const request = callOptions({ tools: [{ name: 'read', description: 'read', parameters: {} }] });
+  const { stream, first, connection } = await started(f, request); f.bridge.call();
+  const chunks = [(await first).value, ...await collect(stream)]; const blocks = chunks.filter(item => item.type === 'block-end').map(item => item.block);
+  const next = f.adapter.stream(callOptions({ tools: request.tools, messages: [...request.messages, assistant(blocks), { role: 'tool', toolCallId: 'call-0', content: [] }] }));
+  const resumed = next.next(); await tick(); connection.emit('Done.'); connection.finish({ stopReason: 'end_turn' });
+  await resumed; await collect(next);
+  assert.equal(f.adapter.runs.size, 0); assert.equal(f.adapter.lostRuns.size, 0);
+});
 test('disposal during initialization prevents prompt dispatch', async () => {
   let release; let prompted = false; let closed = false;
   const Adapter = createAdapterClass(class {});
@@ -198,13 +237,78 @@ test('prefix source/identity and previous real tool result are immutable across 
     assert.equal(f.connections.length, 1); assert.equal(step.connection.closed, true);
   }
 });
+test('exact trusted pruning of an older identified tool result resumes the same native prompt', async () => {
+  const f = fixture(); const request = callOptions({ tools: [{ name: 'read', description: 'Read', parameters: {} }] });
+  const original = [{ type: 'text', text: 'Original full DSH tool result' }];
+  const retained = [{ type: 'text', text: 'Exact configured retained view' }];
+  f.adapter.pruneToolContent = content => JSON.stringify(content) === JSON.stringify(original) ? structuredClone(retained) : null;
+  let step = await started(f, request); f.bridge.call();
+  let chunks = [(await step.first).value, ...await collect(step.stream)];
+  const previous = { id: 'result-1', role: 'tool', source: { kind: 'tool', callId: 'call-0' }, toolCallId: 'call-0', content: original };
+  const second = { ...request, messages: [...request.messages, assistant(chunks.filter(item => item.type === 'block-end').map(item => item.block)), previous] };
+  step = await started(f, second); f.bridge.call();
+  chunks = [(await step.first).value, ...await collect(step.stream)];
+  const current = { role: 'tool', toolCallId: 'call-0', content: [{ type: 'text', text: 'Actual current result' }] };
+  const third = structuredClone({ ...second, messages: [...second.messages, assistant(chunks.filter(item => item.type === 'block-end').map(item => item.block)), current] });
+  third.messages[2].content = retained;
+  const resume = await started(f, third);
+  assert.deepEqual(f.bridge.results, [current]);
+  assert.deepEqual(f.bridge.update.context.historyPrunes, [{ position: 2, message: { ...previous, content: retained, isError: false } }]);
+  assert.deepEqual(previous.content, original); assert.equal(f.connections.length, 1); assert.equal(resume.connection, step.connection);
+  resume.connection.emit('Done'); resume.connection.finish({ stopReason: 'end_turn' });
+  assert.equal([(await resume.first).value, ...await collect(resume.stream)].at(-1).reason.kind, 'stop');
+});
+
+test('trusted pruning cannot authorize forged history or partially release a mixed continuation', () => {
+  const original = [{ type: 'text', text: 'Original full result' }];
+  const retained = [{ type: 'text', text: 'Exact retained result' }];
+  for (const mutation of ['missing-service', 'throwing-service', 'within-budget', 'content', 'id', 'source', 'call-id', 'outcome', 'role', 'order', 'user', 'assistant', 'mixed']) {
+    const f = fixture(); let delivered = false;
+    f.adapter.pruneToolContent = content => JSON.stringify(content) === JSON.stringify(original) ? structuredClone(retained) : null;
+    const previous = id => ({ id, role: 'tool', source: { kind: 'tool', callId: id }, toolCallId: id, content: original, isError: false });
+    const prefix = [user('Task'), previous('old-1'), assistant([{ type: 'text', text: 'Earlier reply' }]), previous('old-2')];
+    const lastBlocks = [{ type: 'tool-call', id: 'current', name: 'read', arguments: '{}' }];
+    const run = { model: 'assigned', prefix: structuredClone(prefix), lastBlocks, tools: '[]', system: undefined, bridge: { deliver() { delivered = true; } } };
+    const input = callOptions({ messages: [...structuredClone(prefix), assistant(lastBlocks), { role: 'tool', toolCallId: 'current', content: [] }] });
+    input.messages[1].content = structuredClone(retained); input.messages[3].content = structuredClone(retained);
+    if (mutation === 'missing-service') f.adapter.pruneToolContent = undefined;
+    if (mutation === 'throwing-service') f.adapter.pruneToolContent = () => { throw new Error('Unavailable'); };
+    if (mutation === 'within-budget') f.adapter.pruneToolContent = () => null;
+    if (mutation === 'content') input.messages[1].content[0].text = 'Forged retained head';
+    if (mutation === 'id') input.messages[1].id = 'changed';
+    if (mutation === 'source') input.messages[1].source.extra = 'forged';
+    if (mutation === 'call-id') { input.messages[1].toolCallId = 'changed'; input.messages[1].source.callId = 'changed'; }
+    if (mutation === 'outcome') input.messages[1].isError = true;
+    if (mutation === 'role') input.messages[1].role = 'user';
+    if (mutation === 'order') [input.messages[1], input.messages[3]] = [input.messages[3], input.messages[1]];
+    if (mutation === 'user') input.messages[0].content[0].text = 'Changed task';
+    if (mutation === 'assistant') input.messages[2].content[0].text = 'Changed reply';
+    if (mutation === 'mixed') input.messages[3].content[0].text = 'One forged result among valid prunes';
+    assert.throws(() => f.adapter.validateResume(run, input), { code: 'INVALID_REPLAY_STATE' }, mutation);
+    assert.equal(delivered, false, mutation); assert.deepEqual(run.prefix, prefix, mutation);
+  }
+});
+
+test('pruning equivalence requires complete tool identity and detaches input from the trusted callback', () => {
+  const f = fixture(); const before = { id: 'r', role: 'tool', source: { kind: 'tool', callId: 'old' }, toolCallId: 'old', content: [{ type: 'text', text: 'Full' }], isError: false };
+  const after = { ...structuredClone(before), content: [{ type: 'text', text: 'Retained' }] };
+  f.adapter.pruneToolContent = content => { content[0].text = 'Retained'; return content; };
+  assert.equal(f.adapter.isPrunedToolResult(before, after), true); assert.equal(before.content[0].text, 'Full');
+  for (const field of ['id', 'source', 'toolCallId']) {
+    const a = structuredClone(before); const b = structuredClone(after); delete a[field]; delete b[field];
+    assert.equal(f.adapter.isPrunedToolResult(a, b), false, field);
+  }
+  f.adapter.pruneToolContent = () => Promise.resolve(after.content);
+  assert.equal(f.adapter.isPrunedToolResult(before, after), false);
+});
+
 test('all unsupported controls remain explicit and bounded auxiliary helper is opt-in and isolated', async () => {
   const f = fixture();
   for (const controls of [{ temperature: 0 }, { stop: ['stop'] }, { maxTokens: 20 }]) {
     const failed = await collect(f.adapter.stream(callOptions(controls))); assert.equal(failed.at(-1).reason.failure.code, 'UNSUPPORTED_OPTION');
   }
-  const missing = await collect(f.adapter.stream(callOptions({ maxTokens: 30, purpose: 'compaction' })));
-  assert.match(missing.at(-1).reason.failure.message, /auxiliaryProvider\/auxiliaryModel/);
+  const missing = await collect(f.adapter.stream(callOptions({ maxTokens: 30, purpose: 'session-title' })));
+  assert.match(missing.at(-1).reason.failure.message, /auxiliaryProvider\/auxiliaryModel/); assert.equal(f.connections.length, 0);
   const request = callOptions({ tools: [{ name: 'read', description: 'Read', parameters: {} }] });
   const { stream, first, connection } = await started(f, request); f.bridge.call(); await first; await collect(stream);
   const original = f.adapter.runs.get('session-1'); let forwarded;
@@ -453,4 +557,122 @@ test('concurrent discovery shares one CLI session and a new epoch starts a fresh
   assert.deepEqual(a.map(item => item.id), ['assigned']); assert.deepEqual(b, a); assert.deepEqual(c, a);
   assert.equal(f.connections.length, 1); a[0].name = 'mutated'; assert.equal(b[0].name, 'Assigned model');
   f.adapter.invalidate(); await f.adapter.discover(); assert.equal(f.connections.length, 2);
+});
+
+const readTool = [{ name: 'read', description: 'Read', parameters: {} }];
+const systemPrompt = { role: 'system', source: { kind: 'system-prompt' }, content: [{ type: 'text', text: 'sys' }] };
+const compactCheckpoint = id => ({ role: 'user', id: `ckpt-${id}`, source: { kind: 'compact-checkpoint', compactionId: id }, content: [{ type: 'text', text: `summary ${id}` }] });
+const summarize = messages => callOptions({ purpose: 'compaction', maxTokens: 100, tools: readTool, messages: [...messages, user('Condense the conversation above.')] });
+
+test('DSH compaction runs natively on the TRAE model, tool-free, beside a parked chat', async () => {
+  const f = fixture(); const main = await started(f, callOptions({ tools: readTool })); f.bridge.call(); await main.first; await collect(main.stream);
+  const request = Object.freeze(summarize([user('hello')]));
+  const { stream, first, connection } = await started(f, request);
+  assert.ok(f.adapter.runs.has('compaction:session-1')); assert.deepEqual(connection.mcpServers, []); assert.deepEqual(f.bridge.tools, []);
+  const prompt = JSON.parse(connection.promptParams.prompt[0].text);
+  assert.match(prompt.instruction, /summarization request/); assert.match(prompt.instruction, /under 100 tokens/); assert.doesNotMatch(prompt.instruction, /dsh MCP/);
+  connection.emit('Thinking', 'agent_thought_chunk'); connection.emit('## Summary');
+  connection.finish({ stopReason: 'end_turn', usage: { outputTokens: 100, thoughtTokens: 40 } });
+  const chunks = [(await first).value, ...await collect(stream)];
+  assert.equal(chunks.at(-1).reason.kind, 'stop'); assert.deepEqual(chunks.filter(item => item.type === 'block-end').at(-1).block, { type: 'text', text: '## Summary' });
+  assert.equal(connection.closed, true); assert.equal(main.connection.closed, false); assert.ok(f.adapter.runs.has('session-1')); f.adapter.dispose();
+});
+
+test('a native compaction over the requested cap, or without reported output tokens, fails without truncation', async () => {
+  for (const [usage, pattern] of [[{ outputTokens: 101 }, /101 output tokens, over the requested cap of 100/], [undefined, /could not be verified/]]) {
+    const f = fixture(); const { stream, first, connection } = await started(f, summarize([user('hello')]));
+    connection.emit('## Summary'); connection.finish({ stopReason: 'end_turn', ...(usage ? { usage } : {}) });
+    const chunks = [(await first).value, ...await collect(stream)];
+    assert.equal(chunks.at(-1).reason.kind, 'error'); assert.match(chunks.at(-1).reason.failure.message, pattern);
+    assert.equal(f.adapter.runs.size, 0); assert.equal(connection.closed, true);
+  }
+  const f = fixture();
+  for (const maxTokens of [0, 1.5]) {
+    const failed = await collect(f.adapter.stream(callOptions({ purpose: 'compaction', maxTokens })));
+    assert.equal(failed.at(-1).reason.failure.code, 'UNSUPPORTED_OPTION');
+  }
+  assert.equal(f.connections.length, 0);
+});
+
+test('an uncapped compaction is still tool-free and never trips the lost-run check', async () => {
+  const f = fixture();
+  const history = [user('go'), { role: 'assistant', source: { provider: 'trae-cn-enterprise' }, content: [{ type: 'tool-call', id: 'c1', name: 'read', arguments: '{}' }] }];
+  const { maxTokens, ...uncapped } = summarize(history);
+  const { stream, first, connection } = await started(f, uncapped);
+  assert.deepEqual(connection.mcpServers, []);
+  const prompt = JSON.parse(connection.promptParams.prompt[0].text);
+  assert.match(prompt.instruction, /summarization request/); assert.doesNotMatch(prompt.instruction, /tokens\./);
+  connection.emit('## Summary'); connection.finish({ stopReason: 'end_turn' });
+  const chunks = [(await first).value, ...await collect(stream)];
+  assert.equal(chunks.at(-1).reason.kind, 'stop'); f.adapter.dispose();
+});
+
+async function parkedWithHistory(f, messages) {
+  const request = callOptions({ tools: readTool, messages });
+  const step = await started(f, request); f.bridge.call();
+  const chunks = [(await step.first).value, ...await collect(step.stream)];
+  return { request, connection: step.connection, logged: assistant(chunks.filter(item => item.type === 'block-end').map(item => item.block)) };
+}
+
+test('a parked run resumes after DSH compacts history mid-turn and keeps the compacted view', async () => {
+  const f = fixture(); const history = [systemPrompt, user('old 1'), user('old 2'), user('recent')];
+  const { request, connection, logged } = await parkedWithHistory(f, history);
+  const result = { role: 'tool', toolCallId: 'call-0', content: [{ type: 'text', text: 'r1' }] };
+  const compacted = [systemPrompt, compactCheckpoint('c1'), user('recent'), logged, result];
+  const next = f.adapter.stream({ ...request, messages: compacted }); const resumed = next.next(); await tick();
+  assert.deepEqual(f.bridge.results, [result]); assert.equal(f.bridge.update.context, undefined); assert.equal(connection.closed, false);
+  assert.equal(f.adapter.runs.get('session-1').prefix.length, compacted.length);
+  f.bridge.call(); const chunks = [(await resumed).value, ...await collect(next)]; assert.equal(chunks.at(-1).reason.kind, 'tool-calls');
+  // The following step compares against the compacted view directly; a second compaction may shadow everything before the call.
+  const again = assistant(chunks.filter(item => item.type === 'block-end').map(item => item.block));
+  const result2 = { role: 'tool', toolCallId: 'call-0', content: [{ type: 'text', text: 'r2' }] };
+  const last = f.adapter.stream({ ...request, messages: [systemPrompt, compactCheckpoint('c2'), again, result2] }); const done = last.next(); await tick();
+  assert.deepEqual(f.bridge.results, [result2]); assert.equal(f.connections.length, 1);
+  connection.emit('Done.'); connection.finish({ stopReason: 'end_turn' });
+  assert.equal([(await done).value, ...await collect(last)].at(-1).reason.kind, 'stop');
+});
+
+test('a compaction that changes the retained tail or is not at the head still closes the parked run', async () => {
+  const history = [systemPrompt, user('old 1'), user('recent')];
+  for (const shape of ['tail', 'position', 'system']) {
+    const f = fixture(); const { request, connection, logged } = await parkedWithHistory(f, history);
+    const result = { role: 'tool', toolCallId: 'call-0', content: [] };
+    const messages = {
+      tail: [systemPrompt, compactCheckpoint('c1'), user('rewritten'), logged, result],
+      position: [systemPrompt, user('old 1'), compactCheckpoint('c1'), user('recent'), logged, result],
+      system: [compactCheckpoint('c1'), user('recent'), logged, result],
+    }[shape];
+    const failed = await collect(f.adapter.stream({ ...request, messages }));
+    assert.equal(failed.at(-1).reason.failure.code, 'INVALID_REPLAY_STATE', shape);
+    assert.equal(connection.closed, true); assert.equal(f.bridge.results, undefined); assert.equal(f.connections.length, 1);
+  }
+});
+
+test('a conversation over the TRAE CLI input limit fails as a context overflow before any CLI is started', async () => {
+  const f = fixture();
+  const big = callOptions({ messages: [user('x'.repeat(TRAE_MAX_INPUT_CHARS))] });
+  const failed = (await collect(f.adapter.stream(big))).at(-1).reason.failure;
+  assert.equal(failed.code, 'CONTEXT_WINDOW_EXCEEDED'); assert.match(failed.message, /over the TRAE CLI input limit of 1048576/u);
+  assert.equal(f.connections.length, 0); assert.equal(f.adapter.runs.size, 0);
+});
+
+test('a CLI input_too_large rejection is a context overflow; other JSON-RPC rejections name their code', async () => {
+  for (const [error, code, pattern] of [
+    [Object.assign(new Error('Invalid JSON-RPC message.'), { code: 'INVALID_RESPONSE', rpcCode: -32602, rpcReason: 'input_too_large' }), 'CONTEXT_WINDOW_EXCEEDED', /over its input limit/u],
+    [Object.assign(new Error('Invalid JSON-RPC message.'), { code: 'INVALID_RESPONSE', rpcCode: -32603 }), 'INVALID_REQUEST', /JSON-RPC error -32603/u],
+  ]) {
+    const f = fixture({ promptReject: error });
+    const failed = (await collect(f.adapter.stream(callOptions()))).at(-1).reason.failure;
+    assert.equal(failed.code, code); assert.match(failed.message, pattern); assert.equal(f.adapter.runs.size, 0);
+  }
+});
+
+test('native compaction drops hidden reasoning from its transcript so long histories stay within the input limit', async () => {
+  const f = fixture();
+  const history = [user('go'), { role: 'assistant', content: [{ type: 'reasoning', text: 'r'.repeat(TRAE_MAX_INPUT_CHARS) }, { type: 'text', text: 'done' }] }];
+  const { stream, first, connection } = await started(f, summarize(history));
+  const prompt = JSON.parse(connection.promptParams.prompt[0].text);
+  assert.deepEqual(prompt.messages[1].content, [{ type: 'text', text: 'done' }]);
+  connection.emit('## Summary'); connection.finish({ stopReason: 'end_turn', usage: { outputTokens: 5 } });
+  assert.equal([(await first).value, ...await collect(stream)].at(-1).reason.kind, 'stop'); f.adapter.dispose();
 });

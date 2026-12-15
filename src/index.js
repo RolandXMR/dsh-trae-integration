@@ -32,6 +32,13 @@ export function apply(ctx, config) {
   const Adapter = createAdapterClass(LlmAdapter);
   const adapter = new Adapter(options, async () => signingIn > 0 ? undefined : ctx.credentials.readRecord(key), {
     boundedAuxiliaryStream: createBoundedAuxiliaryStream(options, ctx.llm),
+    // A preset's isolated pruning service can differ from the Host realm visible through agent.ctx.
+    pruneToolContent: (content, sessionId) => {
+      const agent = ctx.get('agents')?.get(sessionId);
+      if (!agent) return;
+      const pruner = ctx.get('agentPresets')?.serviceFor(agent, 'toolResultPruner') ?? agent.ctx.get('toolResultPruner');
+      return pruner?.pruneContent(content);
+    },
   });
   ctx.effect(() => () => adapter.dispose());
   ctx.llm.registerAdapter([PROVIDER], adapter);

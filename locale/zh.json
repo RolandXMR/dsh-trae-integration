@@ -14,7 +14,7 @@
     "modelCacheMs": "模型目录缓存时长（毫秒）",
     "maxFrameBytes": "协议帧和事件缓冲区的最大字节数",
     "maxParkedRuns": "同时挂起的会话上限",
-    "auxiliaryProvider": "可选：用于有输出上限的标题/压缩调用的服务商（TRAE 无输出上限），需与 auxiliaryModel 一起设置",
-    "auxiliaryModel": "可选：用于有输出上限的标题/压缩调用的模型，需与 auxiliaryProvider 一起设置"
+    "auxiliaryProvider": "可选：用于有输出上限的标题调用，并代替 TRAE 原生压缩处理压缩调用的服务商，需与 auxiliaryModel 一起设置",
+    "auxiliaryModel": "可选：用于有输出上限的标题与压缩调用的模型（优先于 TRAE 原生压缩），需与 auxiliaryProvider 一起设置"
   }
 }

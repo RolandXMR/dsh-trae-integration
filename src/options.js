@@ -3,7 +3,7 @@ import { isAbsolute, join, resolve } from 'node:path';
 
 export const PROVIDER = 'trae-cn-enterprise';
 export const OWNER = 'trae-integration';
-export const VERSION = '1.0.0';
+export const VERSION = '1.0.1';
 export const DEFAULTS = Object.freeze({
   cliPath: 'traecli',
   cliHome: join(homedir(), '.local', 'share', 'dsh-trae-integration', 'cli'),
