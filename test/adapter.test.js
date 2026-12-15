@@ -1,0 +1,456 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createAdapterClass, transcript } from '../src/adapter.js';
+import { permissionOutcome } from '../src/acp.js';
+import { PROVIDER, resolveOptions } from '../src/options.js';
+
+const options = resolveOptions({ cliPath: '/test/traecli', cliHome: '/test/trae-home', modelCacheMs: 5000 });
+const grant = { kind: 'grant', payload: { version: 1, mode: 'cn-enterprise-browser', configuredCliPath: options.cliPath, cliPath: options.cliPath, cliHome: options.cliHome, loginBaseURL: '' } };
+const user = text => ({ role: 'user', content: [{ type: 'text', text }] });
+const assistant = content => ({ role: 'assistant', source: { kind: 'model', provider: PROVIDER, model: 'assigned' }, content });
+const callOptions = overrides => ({ provider: PROVIDER, model: 'assigned', sessionId: 'session-1', messages: [user('hello')], ...overrides });
+const collect = async stream => { const result = []; for await (const chunk of stream) result.push(chunk); return result; };
+const tick = () => new Promise(resolve => setImmediate(resolve));
+
+function fixture({ noGrant = false, modelEmpty = false, promptReject } = {}) {
+  const connections = []; let bridge; let currentGrant = noGrant ? undefined : grant;
+  class Bridge {
+    constructor(tools, onCall) { this.tools = structuredClone(tools ?? []); this.onCall = onCall; this.pending = new Map(); this.closed = false; }
+    async listen() { return { type: 'http', name: 'dsh', url: 'http://127.0.0.1:1/mcp', headers: [] }; }
+    call(name = 'read', args = {}) { const event = { type: 'tool', id: `call-${this.pending.size}`, name, arguments: JSON.stringify(args) }; this.pending.set(event.id, event); this.onCall(event); }
+    markEmitted(id) { this.pending.get(id).emitted = true; }
+    deliver(results, update) { const expected = [...this.pending.values()].filter(item => item.emitted); if (JSON.stringify(results.map(item => item.toolCallId)) !== JSON.stringify(expected.map(item => item.id))) throw Object.assign(new Error('Result mismatch'), { code: 'INVALID_REPLAY_STATE' }); this.results = structuredClone(results); this.update = structuredClone(update); this.tools = structuredClone(update?.tools ?? this.tools); for (const result of results) this.pending.delete(result.toolCallId); }
+    close() { this.closed = true; }
+  }
+  const Adapter = createAdapterClass(class {});
+  const adapter = new Adapter(options, async () => currentGrant, {
+    prepareHome: async () => {}, executablePath: async () => options.cliPath,
+    makeBridge: (tools, onCall) => (bridge = new Bridge(tools, onCall)),
+    open: async (_file, _options, handlers) => {
+      const connection = { handlers, initialize: { agentCapabilities: { mcpCapabilities: { http: true } } }, closed: false,
+        async newSession() { return { sessionId: `native-${connections.length}`, configOptions: [{ id: 'actual-model', category: 'model', type: 'select', currentValue: 'assigned', options: modelEmpty ? [] : [{ value: 'assigned', name: 'Assigned model' }] }] }; },
+        close(error) { this.closed = true; handlers.closed?.(error); },
+        peer: { notify(method, params) { connection.cancel = { method, params }; }, request(method, params) {
+          if (method === 'session/set_config_option') {
+            connection.selections ??= []; connection.selections.push(params);
+            return Promise.resolve({ configOptions: [{ id: 'actual-model', category: 'model', type: 'select', currentValue: params.value, options: [{ value: 'assigned', name: 'Assigned model' }] }] });
+          }
+          if (method !== 'session/prompt') throw new Error(`Unexpected ${method}`);
+          connection.promptParams = params;
+          return new Promise((resolve, reject) => { connection.finish = resolve; connection.reject = reject; if (promptReject) reject(promptReject); });
+        } },
+        emit(text, type = 'agent_message_chunk') { handlers.notification('session/update', { sessionId: `native-${connections.indexOf(connection) + 1}`, update: { sessionUpdate: type, content: { type: 'text', text } } }); },
+      }; connections.push(connection); return connection;
+    },
+  });
+  return { adapter, connections, get bridge() { return bridge; }, setGrant(value) { currentGrant = value; } };
+}
+
+async function started(f, request) {
+  const stream = f.adapter.stream(request);
+  const first = stream.next();
+  await tick();
+  return { stream, first, connection: f.connections.at(-1) };
+}
+
+test('catalog contains only assigned IDs with explicit ACP bridge badge', async () => {
+  const f = fixture(); const models = await f.adapter.listModels(PROVIDER);
+  assert.deepEqual(models.map(item => item.id), ['assigned']);
+  assert.equal(models[0].badge.text.en, 'ACP agent bridge');
+  assert.deepEqual(models[0].inputModalities, ['text']);
+  models[0].name = 'changed'; assert.equal((await f.adapter.listModels(PROVIDER))[0].name, 'Assigned model');
+  assert.equal(f.connections.length, 1);
+  assert.equal((await f.adapter.resolveModel(PROVIDER, 'assigned')).badge, undefined);
+  assert.equal(f.adapter.providerInfo(PROVIDER).name, 'TRAE');
+  assert.deepEqual(f.adapter.modelDetails, [{ id: 'assigned', name: 'Assigned model', reasoningInspection: 'inspected', reasoningEfforts: [] }]);
+  assert.equal(f.connections[0].selections.length, 1); assert.equal(f.connections[0].promptParams, undefined);
+});
+test('unauthorized catalog is empty, unknown model fails without generation', async () => {
+  const missing = fixture({ noGrant: true }); assert.deepEqual(await missing.adapter.listModels(PROVIDER), []);
+  await assert.rejects(missing.adapter.resolveModel(PROVIDER, 'assigned'), { code: 'MISSING_CREDENTIAL' });
+  const f = fixture(); await assert.rejects(f.adapter.resolveModel(PROVIDER, 'unknown'), { code: 'MODEL_UNSUPPORTED' });
+  assert.equal(f.connections[0].promptParams, undefined);
+});
+test('successful empty account catalog is not replaced by invented models', async () => {
+  const f = fixture({ modelEmpty: true }); await assert.rejects(f.adapter.listModels(PROVIDER), { code: 'DISCOVERY_FAILED' });
+  assert.deepEqual(f.adapter.catalog, []);
+});
+test('text/reasoning stream closes blocks and emits exactly one terminal finish', async () => {
+  const f = fixture(); const { stream, first, connection } = await started(f, callOptions());
+  connection.emit('Think', 'agent_thought_chunk'); connection.emit('Hello'); connection.finish({ stopReason: 'end_turn' });
+  const chunks = [(await first).value, ...await collect(stream)];
+  assert.deepEqual(chunks.filter(item => item.type === 'block-end').map(item => item.block), [{ type: 'reasoning', text: 'Think' }, { type: 'text', text: 'Hello' }]);
+  assert.equal(chunks.at(-1).reason.kind, 'stop'); assert.equal(chunks.filter(item => item.type === 'finish').length, 1);
+  assert.equal(f.adapter.runs.size, 0); assert.equal(connection.closed, true);
+});
+test('MCP tool handoff parks prompt, injects actual logged result and resumes same native prompt', async () => {
+  const f = fixture(); const request = callOptions({ tools: [{ name: 'read', description: 'read', parameters: { type: 'object' } }] });
+  const { stream, first, connection } = await started(f, request);
+  connection.emit('Reading.'); f.bridge.call('read', { file: 'a' });
+  const chunks = [(await first).value, ...await collect(stream)];
+  assert.equal(chunks.at(-1).reason.kind, 'tool-calls'); assert.equal(connection.closed, false);
+  const blocks = chunks.filter(item => item.type === 'block-end').map(item => item.block);
+  const result = { role: 'tool', toolCallId: 'call-0', content: [{ type: 'text', text: 'host-modified actual result' }] };
+  const next = f.adapter.stream(callOptions({ tools: request.tools, messages: [...request.messages, assistant(blocks), result] }));
+  const resumed = next.next(); await tick();
+  assert.deepEqual(f.bridge.results, [result]); assert.equal(f.connections.length, 1);
+  connection.emit('Done.'); connection.finish({ stopReason: 'end_turn' });
+  const done = [(await resumed).value, ...await collect(next)]; assert.equal(done.at(-1).reason.kind, 'stop');
+});
+test('history/model/purpose/source/result mismatch closes parked run without replay', async () => {
+  for (const mutation of ['history', 'model', 'purpose', 'source', 'result', 'user-task', 'nonce']) {
+    const f = fixture(); const request = callOptions({ tools: [{ name: 'read', description: 'read', parameters: {} }] });
+    const { stream, first, connection } = await started(f, request); f.bridge.call();
+    const chunks = [(await first).value, ...await collect(stream)]; const blocks = chunks.filter(item => item.type === 'block-end').map(item => item.block);
+    const logged = assistant(blocks); const resume = callOptions({ tools: request.tools, messages: [...request.messages, logged, { role: 'tool', toolCallId: 'call-0', content: [] }] });
+    if (mutation === 'history') resume.messages[0] = user('different');
+    if (mutation === 'model') resume.model = 'different';
+    if (mutation === 'purpose') resume.purpose = 'different';
+    if (mutation === 'source') logged.source = { kind: 'relay' };
+    if (mutation === 'result') resume.messages.at(-1).toolCallId = 'forged';
+    if (mutation === 'user-task') resume.messages.push({ ...user('new task'), source: { kind: 'user' } });
+    if (mutation === 'nonce') logged.source.replayState = { response: { runNonce: 'forged' } };
+    const failed = await collect(f.adapter.stream(resume)); assert.equal(failed.at(-1).reason.failure.code, 'INVALID_REPLAY_STATE');
+    assert.equal(connection.closed, true); assert.equal(f.connections.length, 1); assert.equal(f.bridge.results, undefined);
+  }
+});
+test('concurrent rejected calls do not remove active request lock', async () => {
+  const f = fixture(); const { stream, first, connection } = await started(f, callOptions());
+  for (let i = 0; i < 2; i++) { const other = await collect(f.adapter.stream(callOptions())); assert.equal(other.at(-1).reason.failure.code, 'INVALID_REQUEST'); assert.equal(f.adapter.busy.has('session-1'), true); }
+  connection.emit('done'); connection.finish({ stopReason: 'end_turn' }); await first; await collect(stream);
+  assert.equal(f.adapter.busy.size, 0);
+});
+test('abort cancels native prompt and closes bridge without retry', async () => {
+  const f = fixture(); const controller = new AbortController(); const { stream, first, connection } = await started(f, callOptions({ signal: controller.signal }));
+  controller.abort(); const chunk = (await first).value; assert.equal(chunk.reason.kind, 'aborted'); await collect(stream);
+  assert.equal(connection.cancel.method, 'session/cancel'); assert.equal(connection.closed, true); assert.equal(f.connections.length, 1);
+});
+test('consumer return before terminal closes native run', async () => {
+  const f = fixture(); const { stream, first, connection } = await started(f, callOptions()); connection.emit('x'); await first; await stream.return();
+  assert.equal(connection.closed, true); assert.equal(f.adapter.runs.size, 0);
+});
+test('invalid controls/content fail before dispatch and frozen options remain unchanged', async () => {
+  const f = fixture(); const request = Object.freeze(callOptions({ maxTokens: 5 })); const chunks = await collect(f.adapter.stream(request));
+  assert.equal(chunks.at(-1).reason.failure.code, 'UNSUPPORTED_OPTION'); assert.equal(f.connections.length, 0);
+  assert.throws(() => transcript(callOptions({ messages: [{ role: 'user', content: [{ type: 'image', attachment: {} }] }] })), { code: 'UNSUPPORTED_CONTENT' });
+});
+test('auth-required RPC error becomes actionable AUTH, no raw server error leaks', async () => {
+  const f = fixture({ promptReject: Object.assign(new Error('Invalid JSON-RPC message.'), { code: 'INVALID_RESPONSE', rpcCode: -32000 }) });
+  const chunks = await collect(f.adapter.stream(callOptions())); assert.equal(chunks.at(-1).reason.failure.code, 'AUTH'); assert.equal(f.connections.length, 1);
+});
+test('unknown stop reason and empty response fail, no fabricated usage', async () => {
+  for (const stopReason of ['unknown', 'end_turn']) {
+    const f = fixture(); const { stream, first, connection } = await started(f, callOptions()); connection.finish({ stopReason });
+    const chunks = [(await first).value, ...await collect(stream)]; assert.equal(chunks.at(-1).reason.kind, 'error'); assert.equal(chunks.some(item => item.type === 'usage'), false);
+  }
+});
+test('missing live parked run refuses tool continuation after restart', async () => {
+  const f = fixture();
+  const chunks = await collect(f.adapter.stream(callOptions({ messages: [user('before'), assistant([{ type: 'tool-call', id: 'old', name: 'read', arguments: '{}' }]), { role: 'tool', toolCallId: 'old', content: [] }] })));
+  assert.equal(chunks.at(-1).reason.failure.code, 'INVALID_REPLAY_STATE'); assert.equal(f.connections.length, 0);
+});
+test('disposal during initialization prevents prompt dispatch', async () => {
+  let release; let prompted = false; let closed = false;
+  const Adapter = createAdapterClass(class {});
+  const adapter = new Adapter(options, async () => grant, { prepareHome: async () => {}, executablePath: async () => options.cliPath,
+    makeBridge: () => ({ close() {} }),
+    open: async () => { await new Promise(resolve => { release = resolve; }); return { initialize: {}, close() { closed = true; }, peer: { request() { prompted = true; } } }; },
+  });
+  const result = collect(adapter.stream(callOptions())); await tick(); adapter.dispose(); release();
+  const chunks = await result; assert.equal(chunks.at(-1).reason.failure.code, 'REGISTRATION_DISPOSED'); assert.equal(prompted, false); assert.equal(closed, true); assert.equal(adapter.runs.size, 0);
+});
+test('runtime/time context and revised system/tools reach same pending native prompt intact', async () => {
+  const f = fixture();
+  const system = { id: 'system-old', role: 'system', source: { kind: 'system-prompt' }, content: [{ type: 'text', text: 'Old skills.' }] };
+  const request = callOptions({ system: 'one-shot old', tools: [{ name: 'read', description: 'Read', parameters: {} }], messages: [system, { ...user('hello'), id: 'user-1', source: { kind: 'user' } }] });
+  const { stream, first, connection } = await started(f, request); f.bridge.call();
+  const chunks = [(await first).value, ...await collect(stream)];
+  const logged = assistant(chunks.filter(item => item.type === 'block-end').map(item => item.block));
+  logged.source.replayState = chunks.at(-1).replayState;
+  const result = { role: 'tool', source: { kind: 'tool', callId: 'call-0' }, toolCallId: 'call-0', content: [{ type: 'text', text: 'Actual skill load result.' }], isError: true };
+  const runtime = { id: 'runtime-2', ...user('New session facts.'), source: { kind: 'runtime-context', form: 'snapshot', sections: [{ name: 'skills', text: 'Loaded.' }] } };
+  const clock = { id: 'time-2', ...user('Time sampled before next step.'), source: { kind: 'time-context', form: 'snapshot', sections: [{ name: 'time-context', text: 'Time sampled before next step.' }] } };
+  const revisedTools = [{ name: 'new-skill', description: 'Actual new skill tool', parameters: { type: 'object', properties: { query: { type: 'string' } } } }];
+  const revisedSystem = { ...system, id: 'system-new', content: [{ type: 'text', text: 'New skill instructions.' }] };
+  const resume = f.adapter.stream({ ...request, system: 'one-shot new', tools: revisedTools, messages: [revisedSystem, request.messages[1], logged, runtime, result, clock] });
+  const resumed = resume.next(); await tick();
+  assert.deepEqual(f.bridge.results, [result]); assert.deepEqual(f.bridge.tools, revisedTools);
+  assert.deepEqual(f.bridge.update.context.context, [{ position: 0, message: runtime }, { position: 2, message: clock }]);
+  assert.deepEqual(f.bridge.update.context.systemMessage, revisedSystem); assert.equal(f.bridge.update.context.system, 'one-shot new');
+  assert.deepEqual(f.bridge.update.context.tools, revisedTools); assert.equal(f.connections.length, 1);
+  connection.emit('Done after updated context.'); connection.finish({ stopReason: 'end_turn' });
+  assert.equal([(await resumed).value, ...await collect(resume)].at(-1).reason.kind, 'stop');
+});
+test('prefix source/identity and previous real tool result are immutable across handoffs', async () => {
+  for (const mutation of ['source', 'identity', 'previous-result']) {
+    const f = fixture(); const request = callOptions({ tools: [{ name: 'read', description: 'Read', parameters: {} }], messages: [{ ...user('task'), id: 'u1', source: { kind: 'user' } }] });
+    let step = await started(f, request); f.bridge.call();
+    let chunks = [(await step.first).value, ...await collect(step.stream)];
+    const result = { role: 'tool', toolCallId: 'call-0', content: [{ type: 'text', text: 'Original result.' }] };
+    const second = { ...request, messages: [...request.messages, assistant(chunks.filter(item => item.type === 'block-end').map(item => item.block)), result] };
+    step = await started(f, second); f.bridge.call();
+    chunks = [(await step.first).value, ...await collect(step.stream)];
+    const third = structuredClone({ ...second, messages: [...second.messages, assistant(chunks.filter(item => item.type === 'block-end').map(item => item.block)), result] });
+    if (mutation === 'source') third.messages[0].source = { kind: 'runtime-context' };
+    if (mutation === 'identity') third.messages[0].id = 'forged';
+    if (mutation === 'previous-result') third.messages[2].content[0].text = 'Forged result.';
+    const failed = await collect(f.adapter.stream(third)); assert.equal(failed.at(-1).reason.failure.code, 'INVALID_REPLAY_STATE');
+    assert.equal(f.connections.length, 1); assert.equal(step.connection.closed, true);
+  }
+});
+test('all unsupported controls remain explicit and bounded auxiliary helper is opt-in and isolated', async () => {
+  const f = fixture();
+  for (const controls of [{ temperature: 0 }, { stop: ['stop'] }, { maxTokens: 20 }]) {
+    const failed = await collect(f.adapter.stream(callOptions(controls))); assert.equal(failed.at(-1).reason.failure.code, 'UNSUPPORTED_OPTION');
+  }
+  const missing = await collect(f.adapter.stream(callOptions({ maxTokens: 30, purpose: 'compaction' })));
+  assert.match(missing.at(-1).reason.failure.message, /auxiliaryProvider\/auxiliaryModel/);
+  const request = callOptions({ tools: [{ name: 'read', description: 'Read', parameters: {} }] });
+  const { stream, first, connection } = await started(f, request); f.bridge.call(); await first; await collect(stream);
+  const original = f.adapter.runs.get('session-1'); let forwarded;
+  f.adapter.boundedAuxiliaryStream = async function* (input) { forwarded = input; yield { type: 'finish', reason: { kind: 'stop' } }; };
+  f.adapter.readGrant = () => { throw new Error('Auxiliary dispatch must not read TRAE credentials'); };
+  const bounded = Object.freeze(callOptions({ maxTokens: 30, purpose: 'compaction' }));
+  assert.equal((await collect(f.adapter.stream(bounded))).at(-1).reason.kind, 'stop'); assert.deepEqual({ ...forwarded, signal: undefined }, { ...bounded, signal: undefined }); assert.ok(forwarded.signal instanceof AbortSignal);
+  assert.equal(f.adapter.runs.get('session-1'), original); assert.equal(connection.closed, false); assert.equal(f.connections.length, 1);
+  f.adapter.dispose();
+});
+test('auxiliary dispatch refuses disposal and aborts deferred preparation on unload', async () => {
+  const disposed = fixture(); let dispatched = false;
+  disposed.adapter.boundedAuxiliaryStream = async function* () { dispatched = true; };
+  disposed.adapter.dispose();
+  const failed = await collect(disposed.adapter.stream(callOptions({ purpose: 'session-title', maxTokens: 10 })));
+  assert.equal(failed.at(-1).reason.failure.code, 'REGISTRATION_DISPOSED'); assert.equal(dispatched, false);
+  const f = fixture(); let release; let signal; let generated = false;
+  f.adapter.boundedAuxiliaryStream = async function* (options) { signal = options.signal; await new Promise(resolve => { release = resolve; }); options.signal.throwIfAborted(); generated = true; };
+  const pending = collect(f.adapter.stream(callOptions({ purpose: 'compaction', maxTokens: 10 })));
+  await tick(); f.adapter.dispose(); assert.equal(signal.aborted, true); release();
+  assert.equal((await pending).at(-1).reason.failure.code, 'REGISTRATION_DISPOSED'); assert.equal(generated, false); assert.equal(f.connections.length, 0);
+});
+test('changed controls cannot release a parked tool result', async () => {
+  for (const control of ['maxTokens', 'temperature', 'stop', 'reasoningEffort']) {
+    const f = fixture(); const request = callOptions({ tools: [{ name: 'read', description: 'Read', parameters: {} }] });
+    const step = await started(f, request); f.bridge.call();
+    const chunks = [(await step.first).value, ...await collect(step.stream)];
+    const resume = { ...request, [control]: control === 'stop' ? ['stop'] : 10, messages: [...request.messages, assistant(chunks.filter(item => item.type === 'block-end').map(item => item.block)), { role: 'tool', toolCallId: 'call-0', content: [] }] };
+    const failed = await collect(f.adapter.stream(resume));
+    assert.equal(failed.at(-1).reason.failure.code, control === 'reasoningEffort' ? 'INVALID_REPLAY_STATE' : 'UNSUPPORTED_OPTION');
+    assert.equal(f.bridge.results, undefined); assert.equal(f.connections.length, 1); f.adapter.dispose();
+  }
+});
+test('mutating an emitted block cannot rewrite the parked assistant guard', async () => {
+  const f = fixture(); const request = callOptions({ tools: [{ name: 'read', description: 'Read', parameters: {} }] });
+  const step = await started(f, request); f.bridge.call();
+  const chunks = [(await step.first).value];
+  for await (const chunk of step.stream) { if (chunk.type === 'block-end') chunk.block.name = 'forged'; chunks.push(chunk); }
+  const blocks = chunks.filter(item => item.type === 'block-end').map(item => item.block);
+  const failed = await collect(f.adapter.stream({ ...request, messages: [...request.messages, assistant(blocks), { role: 'tool', toolCallId: 'call-0', content: [] }] }));
+  assert.equal(failed.at(-1).reason.failure.code, 'INVALID_REPLAY_STATE'); assert.equal(f.bridge.results, undefined); assert.equal(f.connections.length, 1);
+});
+test('unbounded auxiliary native requests use a separate key from a parked chat', async () => {
+  const f = fixture(); const request = callOptions({ tools: [{ name: 'read', description: 'Read', parameters: {} }] });
+  const main = await started(f, request); f.bridge.call(); await main.first; await collect(main.stream);
+  const title = await started(f, callOptions({ purpose: 'session-title' }));
+  assert.equal(f.adapter.runs.size, 2); assert.ok(f.adapter.runs.has('session-title:session-1'));
+  title.connection.emit('Title'); title.connection.finish({ stopReason: 'end_turn' }); await title.first; await collect(title.stream);
+  assert.equal(f.adapter.runs.size, 1); assert.equal(main.connection.closed, false); f.adapter.dispose();
+});
+test('lost parked native run still refuses continuation when runtime context follows result', async () => {
+  const f = fixture();
+  const messages = [user('task'), assistant([{ type: 'tool-call', id: 'old', name: 'read', arguments: '{}' }]), { role: 'tool', toolCallId: 'old', content: [] }, { ...user('clock'), source: { kind: 'time-context' } }];
+  const failed = await collect(f.adapter.stream(callOptions({ messages })));
+  assert.equal(failed.at(-1).reason.failure.code, 'INVALID_REPLAY_STATE'); assert.equal(f.connections.length, 0);
+});
+test('invalidation and disposal clear models and parked runs', async () => {
+  const f = fixture(); await f.adapter.listModels(PROVIDER); f.adapter.invalidate(); assert.deepEqual(f.adapter.catalog, []); assert.deepEqual(f.adapter.modelDetails, []);
+  f.adapter.dispose(); await assert.rejects(f.adapter.listModels(PROVIDER), { code: 'REGISTRATION_DISPOSED' });
+});
+function withEffortControl(f, { confirm = true, efforts = ['low', 'medium', 'high'], current = 'medium' } = {}) {
+  const original = f.adapter.open; const sets = []; const state = { current };
+  f.adapter.open = async (...args) => {
+    const connection = await original(...args); const newSession = connection.newSession;
+    const control = () => ({ id: 'reasoning_effort', category: 'thought_level', type: 'select', currentValue: state.current, options: efforts.map(value => ({ value, name: value })) });
+    connection.newSession = async () => {
+      const native = await newSession(); Object.assign(native.configOptions[0].options[0], { _meta: { trae: {
+        contextWindow: 200_000, maxContextWindow: 1_000_000, supportsMaxMode: true, load: { percent: 575 }, dailyQuota: { token: 'SECRET' },
+      } } }); native.configOptions.push(control()); return native;
+    };
+    const request = connection.peer.request;
+    connection.peer.request = (method, params) => {
+      if (method !== 'session/set_config_option') return request(method, params);
+      if (params.configId === 'reasoning_effort') { sets.push(params.value); if (confirm) state.current = params.value; }
+      const model = params.configId === 'actual-model' ? params.value : 'assigned';
+      return Promise.resolve({ configOptions: [{ id: 'actual-model', category: 'model', type: 'select', currentValue: model, options: [{ value: 'assigned', name: 'Assigned model' }] }, control()] });
+    };
+    return connection;
+  };
+  return sets;
+}
+test('exact-route context window and per-model reasoning efforts are advertised; MAX/load/quota stay UI-only', async () => {
+  const f = fixture(); withEffortControl(f);
+  const models = await f.adapter.listModels(PROVIDER); const resolved = await f.adapter.resolveModel(PROVIDER, 'assigned');
+  assert.equal(f.adapter.modelDetails[0].contextWindow, 200_000); assert.equal(f.adapter.modelDetails[0].loadPercent, 575);
+  assert.deepEqual(f.adapter.modelDetails[0].reasoningEfforts, ['low', 'medium', 'high']);
+  assert.deepEqual(resolved.reasoning, { efforts: [{ id: 'low', name: 'Low' }, { id: 'medium', name: 'Medium' }, { id: 'high', name: 'High' }], defaultEffort: 'medium' });
+  assert.doesNotMatch(JSON.stringify(models), /context|supportsMaxMode|loadPercent|SECRET/u);
+  assert.deepEqual(resolved.context, { contextWindow: 200_000 }); assert.doesNotMatch(JSON.stringify(resolved), /maxContext|supportsMaxMode|loadPercent|SECRET/u);
+  assert.equal(f.connections.length, 2); assert.ok(f.connections.every(connection => connection.promptParams === undefined));
+});
+test('uninspected or effort-less models advertise no reasoning', async () => {
+  const f = fixture(); assert.equal((await f.adapter.resolveModel(PROVIDER, 'assigned')).reasoning, undefined);
+  f.adapter.modelDetails = [{ id: 'assigned', name: 'A', reasoningInspection: 'uninspected' }];
+  assert.equal((await f.adapter.resolveModel(PROVIDER, 'assigned')).reasoning, undefined);
+});
+test('an explicit offered reasoning effort is applied to the native session before the prompt', async () => {
+  const f = fixture(); const sets = withEffortControl(f); await f.adapter.listModels(PROVIDER); sets.length = 0;
+  const { stream, first, connection } = await started(f, callOptions({ reasoningEffort: 'high' }));
+  connection.emit('Done'); connection.finish({ stopReason: 'end_turn' }); await first; await collect(stream);
+  const generation = f.connections.at(-1); assert.deepEqual(sets, ['high']); assert.notEqual(generation, f.connections[0]);
+  assert.ok(generation.promptParams);
+});
+test('an effort equal to the native current value is not re-sent, and omission leaves the CLI default', async () => {
+  for (const effort of ['medium', undefined]) {
+    const f = fixture(); const sets = withEffortControl(f); await f.adapter.listModels(PROVIDER);
+    const step = await started(f, callOptions({ reasoningEffort: effort })); step.connection.emit('x'); step.connection.finish({ stopReason: 'end_turn' }); await step.first; await collect(step.stream);
+    assert.deepEqual(sets, []); assert.ok(f.connections.at(-1).promptParams);
+  }
+});
+test('an effort the model does not offer fails explicitly before any session starts', async () => {
+  const f = fixture(); withEffortControl(f);
+  const failed = await collect(f.adapter.stream(callOptions({ reasoningEffort: 'xhigh' })));
+  assert.equal(failed.at(-1).reason.failure.code, 'UNSUPPORTED_OPTION'); assert.match(failed.at(-1).reason.failure.message, /does not offer reasoning effort/);
+  assert.equal(f.connections.length, 2); assert.ok(f.connections.every(connection => connection.promptParams === undefined));
+  const plain = fixture(); const none = await collect(plain.adapter.stream(callOptions({ reasoningEffort: 'high' })));
+  assert.equal(none.at(-1).reason.failure.code, 'UNSUPPORTED_OPTION');
+});
+test('an unconfirmed native effort change aborts without prompting', async () => {
+  const f = fixture(); withEffortControl(f, { confirm: false }); await f.adapter.listModels(PROVIDER);
+  const failed = await collect(f.adapter.stream(callOptions({ reasoningEffort: 'high' })));
+  assert.equal(failed.at(-1).reason.failure.code, 'INVALID_RESPONSE');
+  assert.equal(f.connections.at(-1).promptParams, undefined);
+});
+test('a parked tool run refuses a changed reasoning effort', async () => {
+  const f = fixture(); withEffortControl(f); await f.adapter.listModels(PROVIDER);
+  const request = callOptions({ reasoningEffort: 'low', tools: [{ name: 'read', description: 'Read', parameters: {} }] });
+  const step = await started(f, request); f.bridge.call();
+  const chunks = [(await step.first).value, ...await collect(step.stream)];
+  const blocks = chunks.filter(item => item.type === 'block-end').map(item => item.block);
+  const resume = { ...request, reasoningEffort: 'high', messages: [...request.messages, assistant(blocks), { role: 'tool', toolCallId: 'call-0', content: [] }] };
+  const failed = await collect(f.adapter.stream(resume)); assert.equal(failed.at(-1).reason.failure.code, 'INVALID_REPLAY_STATE');
+  assert.equal(f.bridge.results, undefined); f.adapter.dispose();
+});
+test('model discovery does not select, cancel or prompt an active generation session', async () => {
+  const f = fixture(); const { stream, first, connection } = await started(f, callOptions());
+  await f.adapter.listModels(PROVIDER); assert.equal(f.connections.length, 2); assert.equal(f.connections[1].selections.length, 1);
+  assert.equal(f.connections[1].promptParams, undefined); assert.equal(connection.selections, undefined); assert.equal(connection.cancel, undefined); assert.equal(connection.closed, false);
+  connection.emit('Done'); connection.finish({ stopReason: 'end_turn' }); await first; await collect(stream);
+});
+test('invalidate/dispose/caller abort cancel in-flight discovery inspection and never publish stale models', async () => {
+  for (const action of ['invalidate', 'dispose', 'caller']) {
+    const f = fixture(); let inspecting; let discoverySignal; const caller = new AbortController();
+    const original = f.adapter.open;
+    f.adapter.open = async (...args) => {
+      const connection = await original(...args);
+      connection.peer.request = (method, _params, { signal }) => {
+        assert.equal(method, 'session/set_config_option'); discoverySignal = signal;
+        return new Promise((_resolve, reject) => { inspecting(); signal.addEventListener('abort', () => reject(signal.reason), { once: true }); });
+      };
+      return connection;
+    };
+    const ready = new Promise(resolve => { inspecting = resolve; }); const discovery = f.adapter.discover(caller.signal);
+    await ready;
+    if (action === 'caller') caller.abort(); else f.adapter[action]();
+    await assert.rejects(discovery);
+    assert.equal(discoverySignal.aborted, true); assert.equal(f.connections[0].closed, true); assert.equal(f.connections[0].promptParams, undefined);
+    assert.deepEqual(f.adapter.catalog, []); assert.deepEqual(f.adapter.modelDetails, []); assert.equal(f.adapter.discoveries.size, 0);
+  }
+});
+
+function withMaxModel(f, { maxFails = false } = {}) {
+  const launches = []; const original = f.adapter.open;
+  f.adapter.open = async (file, options, handlers, signal, launch = {}) => {
+    launches.push(launch);
+    if (launch.variant === 'max' && maxFails) throw Object.assign(new Error('variant unsupported'), { code: 'TRANSPORT' });
+    const connection = await original(file, options, handlers, signal); const newSession = connection.newSession;
+    connection.newSession = async (...rest) => {
+      const native = await newSession(...rest);
+      Object.assign(native.configOptions[0].options[0], { _meta: { trae: { contextWindow: 200_000, maxContextWindow: 1_000_000, supportsMaxMode: true, load: { percent: 40 } } } });
+      return native;
+    };
+    return connection;
+  };
+  return launches;
+}
+test('MAX-capable models get an additional @max catalog entry with the MAX context and no leaked metadata', async () => {
+  const f = fixture(); const launches = withMaxModel(f);
+  const models = await f.adapter.listModels(PROVIDER);
+  assert.deepEqual(models.map(item => [item.id, item.name]), [['assigned', 'Assigned model'], ['assigned@max', 'Assigned model Max']]);
+  assert.deepEqual(launches.map(item => item.variant), [undefined, 'max']); assert.equal(launches[1].model, 'assigned');
+  const [base, max] = f.adapter.modelDetails;
+  assert.equal(base.contextWindow, 200_000); assert.equal(max.contextWindow, 1_000_000); assert.equal(max.supportsMaxMode, undefined); assert.equal(max.maxContextWindow, undefined);
+  assert.equal((await f.adapter.resolveModel(PROVIDER, 'assigned@max')).id, 'assigned@max');
+  assert.deepEqual((await f.adapter.resolveModel(PROVIDER, 'assigned')).context, { contextWindow: 200_000 });
+  assert.deepEqual((await f.adapter.resolveModel(PROVIDER, 'assigned@max')).context, { contextWindow: 1_000_000 });
+  assert.doesNotMatch(JSON.stringify(models), /context|supportsMaxMode|loadPercent/u);
+  assert.ok(f.connections.every(connection => connection.promptParams === undefined));
+});
+test('models without native MAX support, or a MAX session that cannot start, are not offered', async () => {
+  const plain = fixture(); assert.deepEqual((await plain.adapter.listModels(PROVIDER)).map(item => item.id), ['assigned']);
+  const failing = fixture(); withMaxModel(failing, { maxFails: true });
+  assert.deepEqual((await failing.adapter.listModels(PROVIDER)).map(item => item.id), ['assigned']);
+  await assert.rejects(failing.adapter.resolveModel(PROVIDER, 'assigned@max'), { code: 'MODEL_UNSUPPORTED' });
+});
+test('a @max request launches the CLI on the MAX variant and selects the base model id', async () => {
+  const f = fixture(); const launches = withMaxModel(f); await f.adapter.listModels(PROVIDER); launches.length = 0;
+  const { stream, first, connection } = await started(f, callOptions({ model: 'assigned@max' }));
+  assert.deepEqual(launches, [{ variant: 'max', model: 'assigned' }]);
+  connection.emit('Done'); connection.finish({ stopReason: 'end_turn' }); await first; await collect(stream);
+  const standard = await started(f, callOptions({ sessionId: 'session-2' })); assert.deepEqual(launches.at(-1), {});
+  standard.connection.emit('Done'); standard.connection.finish({ stopReason: 'end_turn' }); await standard.first; await collect(standard.stream);
+});
+
+test('adapter approves only registered DSH bridge tools for the active native session', async () => {
+  const f = fixture(); const request = callOptions({ tools: [{ name: 'read', description: 'Read', parameters: {} }] });
+  const { stream, first, connection } = await started(f, request);
+  const { approveTool } = connection.handlers;
+  assert.equal(approveTool('read', 'native-1'), true); assert.equal(approveTool('write', 'native-1'), false); assert.equal(approveTool('read', 'native-9'), false);
+  f.bridge.call(); await first; await collect(stream); f.adapter.dispose();
+  assert.equal(approveTool('read', 'native-1'), false);
+});
+
+test('DSH MCP approval does not fail a turn and the actual tool result resumes the same prompt', async () => {
+  const f = fixture(); const request = callOptions({ tools: [{ name: 'functions.read', description: 'Read', parameters: {} }] });
+  const { stream, first, connection } = await started(f, request);
+  const approval = { sessionId: 'native-1', options: [{ kind: 'allow_once', optionId: 'allow' }, { kind: 'reject_once', optionId: 'reject' }],
+    toolCall: { rawInput: { serverName: 'dsh', _meta: { codex_approval_kind: 'mcp_tool_call', tool_name: 'functions.read' } } } };
+  assert.deepEqual(permissionOutcome(approval, connection.handlers), { outcome: { outcome: 'selected', optionId: 'allow' } });
+  f.bridge.call('functions.read', { file: 'a' });
+  const chunks = [(await first).value, ...await collect(stream)];
+  assert.equal(chunks.at(-1).reason.kind, 'tool-calls');
+  const result = { role: 'tool', toolCallId: 'call-0', content: [{ type: 'text', text: 'Actual DSH result' }] };
+  const resume = f.adapter.stream({ ...request, messages: [...request.messages, assistant(chunks.filter(item => item.type === 'block-end').map(item => item.block)), result] });
+  const resumed = resume.next(); await tick();
+  assert.deepEqual(f.bridge.results, [result]); assert.equal(f.connections.length, 1);
+  connection.emit('Done.'); connection.finish({ stopReason: 'end_turn' });
+  assert.equal([(await resumed).value, ...await collect(resume)].at(-1).reason.kind, 'stop');
+});
+
+test('native and unknown MCP permission requests still fail closed without executing a DSH tool', async () => {
+  for (const rawInput of [{ command: 'shell' }, { serverName: 'other', _meta: { codex_approval_kind: 'mcp_tool_call', tool_name: 'read' } },
+    { serverName: 'dsh', _meta: { codex_approval_kind: 'mcp_tool_call', tool_name: 'unknown' } }]) {
+    const f = fixture(); const { stream, first, connection } = await started(f, callOptions({ tools: [{ name: 'read', description: 'Read', parameters: {} }] }));
+    const outcome = permissionOutcome({ sessionId: 'native-1', options: [{ kind: 'reject_once', optionId: 'reject' }], toolCall: { rawInput } }, connection.handlers);
+    assert.deepEqual(outcome, { outcome: { outcome: 'selected', optionId: 'reject' } });
+    const chunks = [(await first).value, ...await collect(stream)];
+    assert.equal(chunks.at(-1).reason.failure.code, 'UNSUPPORTED_OPTION');
+    assert.equal(connection.closed, true); assert.equal(f.bridge.pending.size, 0); assert.equal(f.connections.length, 1);
+  }
+});
+
+test('concurrent discovery shares one CLI session and a new epoch starts a fresh one', async () => {
+  const f = fixture();
+  const [a, b, c] = await Promise.all([f.adapter.discover(), f.adapter.discover(), f.adapter.listModels(PROVIDER)]);
+  assert.deepEqual(a.map(item => item.id), ['assigned']); assert.deepEqual(b, a); assert.deepEqual(c, a);
+  assert.equal(f.connections.length, 1); a[0].name = 'mutated'; assert.equal(b[0].name, 'Assigned model');
+  f.adapter.invalidate(); await f.adapter.discover(); assert.equal(f.connections.length, 2);
+});

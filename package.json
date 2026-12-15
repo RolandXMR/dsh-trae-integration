@@ -1,0 +1,26 @@
+{
+  "name": "dsh-trae-integration",
+  "version": "1.0.0",
+  "description": "TRAE CN enterprise browser login and account-discovered models for DSH through the official ACP agent bridge.",
+  "type": "module",
+  "license": "MIT",
+  "repository": { "type": "git", "url": "https://github.com/RolandXMR/dsh-trae-integration.git" },
+  "engines": { "node": ">=22" },
+  "exports": { ".": "./src/index.js", "./client": "./client.js", "./locale/*.json": "./locale/*.json", "./icon": "./icon.svg" },
+  "files": ["src", "client.js", "locale", "icon.svg", "cordis.patch.yml", "scripts/login.js", "README.md", "LICENSE"],
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" }, "client": { "platform": "web", "inject": ["@deepseek-ai/dsh-client-connection", "@deepseek-ai/dsh-api-remotes", "@deepseek-ai/dsh-client-locale", "@deepseek-ai/dsh-client-ui-settings", "@deepseek-ai/dsh-client-ui-settings-models"] } },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": ">=4.1.0 <5",
+    "@deepseek-ai/dsh-llm": ">=0.2.2-rc.5 <0.4.0",
+    "@deepseek-ai/dsh-authorization": ">=0.2.2-rc.5 <0.4.0",
+    "@deepseek-ai/dsh-credentials": ">=0.2.2-rc.5 <0.4.0",
+    "@deepseek-ai/dsh-typert-protocol": ">=0.2.2-rc.5 <0.4.0",
+    "@deepseek-ai/schemastery": ">=3 <4"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "check": "node scripts/check.js",
+    "probe": "node scripts/probe.js",
+    "login": "node scripts/login.js"
+  }
+}

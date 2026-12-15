@@ -1,0 +1,20 @@
+{
+  "meta": {
+    "title": "TRAE",
+    "description": "Connect a CLI-enabled TRAE CN enterprise account using browser sign-in. Account-assigned models appear in DSH's normal selector with an ACP agent bridge badge. The official TRAE CLI owns authentication and token refresh; no API key, PAT or Desktop credential import is used. Requires TRAE CLI 2.0 and enterprise CLI entitlement. Text-only ACP bridge with DSH tool round-trips, per-model reasoning effort and native MAX-context models."
+  },
+  "config": {
+    "cliPath": "TRAE CLI executable (traecli or an absolute path)",
+    "cliHome": "Dedicated private CLI data directory (not Desktop's data directory)",
+    "loginBaseURL": "Optional HTTPS enterprise console URL",
+    "requestTimeoutMs": "ACP request timeout in milliseconds",
+    "loginTimeoutMs": "Browser login timeout in milliseconds",
+    "streamTimeoutMs": "Active stream timeout in milliseconds",
+    "parkedTimeoutMs": "Pending DSH tool result timeout in milliseconds",
+    "modelCacheMs": "Model catalog cache duration in milliseconds",
+    "maxFrameBytes": "Maximum protocol frame/event buffer bytes",
+    "maxParkedRuns": "Maximum simultaneous parked sessions",
+    "auxiliaryProvider": "Optional provider for bounded title/compaction calls (TRAE has no output-token cap); set together with auxiliaryModel",
+    "auxiliaryModel": "Optional model for bounded title/compaction calls; set together with auxiliaryProvider"
+  }
+}

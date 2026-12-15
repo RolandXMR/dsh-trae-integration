@@ -1,0 +1,4 @@
+- insert:
+    - id: trae-integration
+      name: dsh-trae-integration
+      config: {}

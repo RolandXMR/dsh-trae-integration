@@ -1,0 +1,20 @@
+{
+  "meta": {
+    "title": "TRAE",
+    "description": "通过浏览器登录具备 CLI 权益的 TRAE CN 企业账号，将账号分配的模型接入 DSH 原生模型选择器，并显示 ACP 智能体桥接标记。官方 TRAE CLI 负责认证与令牌刷新；不使用 API Key、PAT，也不读取 Desktop 凭据。需要 TRAE CLI 2.0 及企业 CLI 权益。仅文本 ACP 桥接，支持 DSH 工具往返、按模型选择推理强度及原生 MAX 上下文模型。"
+  },
+  "config": {
+    "cliPath": "TRAE CLI 可执行文件（traecli 或绝对路径）",
+    "cliHome": "独立且私有的 CLI 数据目录（不是 Desktop 数据目录）",
+    "loginBaseURL": "可选的 HTTPS 企业控制台地址",
+    "requestTimeoutMs": "ACP 请求超时（毫秒）",
+    "loginTimeoutMs": "浏览器登录超时（毫秒）",
+    "streamTimeoutMs": "活跃流超时（毫秒）",
+    "parkedTimeoutMs": "等待 DSH 工具结果的超时（毫秒）",
+    "modelCacheMs": "模型目录缓存时长（毫秒）",
+    "maxFrameBytes": "协议帧和事件缓冲区的最大字节数",
+    "maxParkedRuns": "同时挂起的会话上限",
+    "auxiliaryProvider": "可选：用于有输出上限的标题/压缩调用的服务商（TRAE 无输出上限），需与 auxiliaryModel 一起设置",
+    "auxiliaryModel": "可选：用于有输出上限的标题/压缩调用的模型，需与 auxiliaryProvider 一起设置"
+  }
+}
