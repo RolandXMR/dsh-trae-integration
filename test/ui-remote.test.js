@@ -42,7 +42,7 @@ async function installedRegression(root) {
   const { Context, Service } = await load('@deepseek-ai/cordis');
   const { remoteMethods } = await load('@deepseek-ai/dsh-typert-protocol');
   const registry = await load('@deepseek-ai/dsh-typert-registry');
-  const { HostConnectionService } = await load('@deepseek-ai/dsh-client-connection');
+  const connectionPlugin = await load('@deepseek-ai/dsh-client-connection');
   const gateway = await load('@deepseek-ai/dsh-api-gateway');
   const { installConnection } = await load('@deepseek-ai/dsh-client-connection/client');
   const clientGateway = await load('@deepseek-ai/dsh-api-gateway/client');
@@ -62,12 +62,12 @@ async function installedRegression(root) {
   const host = new Context(); const client = new Context();
   try {
     await host.plugin(registry.default);
-    await host.plugin(ctx => { new HostConnectionService(ctx, [], {}); });
+    await host.plugin(connectionPlugin);
     await host.plugin(ctx => { new class extends Service { constructor(ctx) { super(ctx, 'remoteAccess'); } decide() { throw new Error('owner calls must bypass policy fixture'); } }(ctx); });
     await host.plugin(gateway.TypertGatewayService);
     assert.equal(host.get('webServer'), undefined);
     // Reproduce the reviewed rc.5 bug with the real custom channel handler.
-    assert.throws(() => host.connection.rpc.handle('/trae-regression-custom', async () => ({ ok: true, value: {} })), /webServer/u);
+    assert.throws(() => host.connection.rpc.handle('/trae-regression-custom', async () => ({ ok: true, value: {} })), /webServer/iu);
     const owned = await host.plugin(Object.assign(ctx => {
       installUiRemote(ctx, controller, () => { refreshCount++; });
       ctx.effect(() => () => controller.dispose());

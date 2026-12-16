@@ -306,13 +306,12 @@ export function createAdapterClass(Base) {
       validateContent(options.messages);
       const messages = alignCompacted(run, options.messages);
       const prefix = visibleMessages(messages.slice(0, run.prefix.length));
-      // The installed DSH loop replaces its leading system-prompt node on
-      // incapable routes. This one producer-owned slot is mutable instructions,
-      // not user/assistant/tool history; forward its complete new value below.
+      // DSH can rebuild its leading system prompt, including section metadata.
+      // Forward the complete replacement only for this producer-owned slot.
       const systemChanged = ownedSystem(run.prefix[0]) && ownedSystem(prefix[0])
         && canonical(prefix[0]) !== canonical(run.prefix[0]);
       const expectedPrefix = structuredClone(run.prefix);
-      if (systemChanged && canonical(prefix[0].source) === canonical(run.prefix[0].source)) expectedPrefix[0] = prefix[0];
+      if (systemChanged) expectedPrefix[0] = prefix[0];
       // DSH may deterministically prune old results before the next step. Preserve every identity, source,
       // outcome and position; accept only the exact trusted service's loss-only transformation.
       const historyPrunes = [];

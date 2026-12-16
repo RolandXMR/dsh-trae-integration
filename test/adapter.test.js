@@ -703,9 +703,17 @@ test('a parked run resumes after DSH compacts history mid-turn and keeps the com
   const f = fixture(); const history = [systemPrompt, user('old 1'), user('old 2'), user('recent')];
   const { request, connection, logged } = await parkedWithHistory(f, history);
   const result = { role: 'tool', toolCallId: 'call-0', content: [{ type: 'text', text: 'r1' }] };
-  const compacted = [systemPrompt, compactCheckpoint('c1'), user('recent'), logged, result];
+  const rebuiltSystem = {
+    ...systemPrompt,
+    id: 'rebuilt-system',
+    source: { kind: 'system-prompt', sections: [{ name: 'tools:sdk', contentIndex: 0 }] },
+    content: [{ type: 'text', text: 'Updated system instructions after compaction' }],
+  };
+  const compacted = [rebuiltSystem, compactCheckpoint('c1'), user('recent'), logged, result];
   const next = f.adapter.stream({ ...request, messages: compacted }); const resumed = next.next(); await tick();
-  assert.deepEqual(f.bridge.results, [result]); assert.equal(f.bridge.update.context, undefined); assert.equal(connection.closed, false);
+  assert.deepEqual(f.bridge.results, [result]);
+  assert.deepEqual(f.bridge.update.context.systemMessage, rebuiltSystem);
+  assert.equal(connection.closed, false);
   assert.equal(f.adapter.runs.get('session-1').prefix.length, compacted.length);
   f.bridge.call(); const chunks = [(await resumed).value, ...await collect(next)]; assert.equal(chunks.at(-1).reason.kind, 'tool-calls');
   // The following step compares against the compacted view directly; a second compaction may shadow everything before the call.
@@ -719,13 +727,14 @@ test('a parked run resumes after DSH compacts history mid-turn and keeps the com
 
 test('a compaction that changes the retained tail or is not at the head still closes the parked run', async () => {
   const history = [systemPrompt, user('old 1'), user('recent')];
-  for (const shape of ['tail', 'position', 'system']) {
+  for (const shape of ['tail', 'position', 'system', 'foreign-system']) {
     const f = fixture(); const { request, connection, logged } = await parkedWithHistory(f, history);
     const result = { role: 'tool', toolCallId: 'call-0', content: [] };
     const messages = {
       tail: [systemPrompt, compactCheckpoint('c1'), user('rewritten'), logged, result],
       position: [systemPrompt, user('old 1'), compactCheckpoint('c1'), user('recent'), logged, result],
       system: [compactCheckpoint('c1'), user('recent'), logged, result],
+      'foreign-system': [{ ...systemPrompt, source: { kind: 'runtime-context' } }, compactCheckpoint('c1'), user('recent'), logged, result],
     }[shape];
     const failed = await collect(f.adapter.stream({ ...request, messages }));
     assert.equal(failed.at(-1).reason.failure.code, 'INVALID_REPLAY_STATE', shape);
