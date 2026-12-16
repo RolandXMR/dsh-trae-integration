@@ -43,6 +43,7 @@ async function installedRegression(root) {
   const { remoteMethods } = await load('@deepseek-ai/dsh-typert-protocol');
   const registry = await load('@deepseek-ai/dsh-typert-registry');
   const connectionPlugin = await load('@deepseek-ai/dsh-client-connection');
+  const desktopAuth = await load('@deepseek-ai/dsh-host-authentication-desktop');
   const gateway = await load('@deepseek-ai/dsh-api-gateway');
   const { installConnection } = await load('@deepseek-ai/dsh-client-connection/client');
   const clientGateway = await load('@deepseek-ai/dsh-api-gateway/client');
@@ -79,7 +80,14 @@ async function installedRegression(root) {
     await assert.rejects(host.traeIntegration.cancel('fixture-attempt'), { code: 'trae/forbidden' });
     assert.equal(beginCount, 0);
     const nativeFetch = host.connection.createSharedFetchHandler('/api');
-    let peer = host.connection.browserPeer; let failCarrier = false;
+    const desktopFixtureSecret = 'D'.repeat(43);
+    await host.plugin(desktopAuth, { readSecret: () => desktopFixtureSecret });
+    const desktopAdmission = host.connection.authentication.authenticate({
+      headers: { cookie: `dsh-desktop-session=${desktopFixtureSecret}` },
+    });
+    assert.ok(desktopAdmission.peer);
+    assert.notEqual(desktopAdmission.peer, host.connection.browserPeer);
+    let peer = desktopAdmission.peer; let failCarrier = false;
     await client.plugin(registry.default);
     await client.plugin(ctx => installConnection(ctx, { interactions: 'none', transport: {
       fetch(input, init) { if (failCarrier) throw new Error('fixture offline'); return nativeFetch.fetch(new Request(new URL(input, 'http://fixture/'), init), peer); },
@@ -126,6 +134,8 @@ async function installedRegression(root) {
     }
     result = await remote.cancel(attemptId); assert.equal(result.error.code, 'trae/forbidden'); assert.equal(beginCount, 1);
     peer = host.connection.browserPeer;
+    assert.equal((await remote.status()).ok, true);
+    peer = desktopAdmission.peer;
     await assert.rejects(host.typertGateway.invoke({ namespace: 'traeIntegration', method: 'cancel', args: { attemptId: 5 }, peer }), { code: 'gateway/input-invalid' });
     await assert.rejects(host.typertGateway.invoke({ namespace: 'traeIntegration', method: 'start', args: { token: 'SECRET' }, peer }), { code: 'gateway/arguments-invalid' });
     failCarrier = true; result = await remote.status(); assert.equal(result.ok, false);
@@ -158,7 +168,7 @@ async function installedRegression(root) {
     assert.throws(() => encode({ ...status, modelCount: 257 }), TypeError);
     assert.throws(() => encode({ ...status, modelCount: 257, models: Array(257).fill(model) }), TypeError);
     assert.throws(() => UI_REMOTE.descriptors[2].parameters[0].codec.create().parse('x'.repeat(129)), /attempt ID/u);
-    console.log(`Installed DSH ${manifest.version}: custom-channel failure reproduced; native Client→Connection→Gateway→Remote status/start/cancel/refresh, browser-only fence, strict inputs, redaction, retry and disposal PASS.`);
+    console.log(`Installed DSH ${manifest.version}: custom-channel failure reproduced; native Client→Connection→Gateway→Remote status/start/cancel/refresh, authenticated Desktop, owner API rejection, strict inputs, redaction, retry and disposal PASS.`);
   } finally { await client.fiber.dispose(); await host.fiber.dispose(); }
 }
 

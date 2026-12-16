@@ -7,7 +7,7 @@ A DSH provider for a **CLI-enabled TRAE CN enterprise account**, using official 
 ## What is implemented
 
 - DSH `llm.registerAdapter`, `listModels`, `resolveModel`, and configurable-provider registration for `trae-cn-enterprise`.
-- Native, localized **Settings → TRAE** and model-provider account cards with browser sign-in, cancellation, safe login-link fallback and model refresh. A plugin-owned Typert Remote service uses DSH's native gateway (not the broken custom-channel RPC registration in `0.2.2-rc.5`). User-only account controls accept only the authenticated browser Peer; no sign-in tool is exposed to the model.
+- Native, localized **Settings → TRAE** and model-provider account cards with browser sign-in, cancellation, safe login-link fallback and model refresh. A plugin-owned Typert Remote service uses DSH's native gateway (not the broken custom-channel RPC registration in `0.2.2-rc.5`). User-only account controls accept the legacy browser Peer and the private Desktop-authenticated Peer introduced in `0.3.0-rc.3`; other owner/API Peers and direct Host calls remain rejected. No sign-in tool is exposed to the model.
 - DSH authorization flow `trae-integration/trae-cn-enterprise`, with one browser account-login method. The official `traecli login` command owns browser launch, callback, token storage, and refresh.
 - A dedicated, private CLI home. DSH stores only a grant descriptor, not TRAE's token. No Desktop cookie, Keychain credential, authentication database, or token import. No API-key, PAT, personal-feature-flag, international-site, or other-provider fallback.
 - Account-discovered ACP model IDs; no hardcoded Desktop catalog. Model changes use the actual advertised ACP model configuration ID and require confirmation.
