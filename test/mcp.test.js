@@ -6,7 +6,7 @@ async function fixture(t) {
   const calls = [];
   const bridge = new ToolBridge([{ name: 'read', description: 'Read', parameters: { type: 'object', properties: {} } }], call => calls.push(call));
   const descriptor = await bridge.listen(); t.after(() => bridge.close());
-  const request = async (method, params, extra = {}) => fetch(descriptor.url, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: descriptor.headers[0].value, ...extra }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) });
+  const request = async (method, params, extra = {}) => fetch(descriptor.url, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${descriptor.token}`, ...extra }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) });
   return { bridge, descriptor, calls, request };
 }
 const tick = () => new Promise(resolve => setTimeout(resolve, 10));
@@ -33,6 +33,23 @@ test('MCP tool calls wait for actual logged DSH results', async t => {
   f.bridge.deliver([{ role: 'tool', toolCallId: call.id, content: [{ type: 'text', text: 'Host changed this result.' }], isError: true }]);
   const response = await (await pending).json(); assert.equal(response.result.content[0].text, 'Host changed this result.'); assert.equal(response.result.isError, true);
 });
+test('a disconnected SSE tool call signals loss and rejects result delivery', { timeout: 3000 }, async t => {
+  const f = await fixture(t);
+  const controller = new AbortController();
+  const disconnected = new Promise(resolve => { f.bridge.onDisconnect = resolve; });
+  const pending = await fetch(f.descriptor.url, {
+    method: 'POST', signal: controller.signal,
+    headers: { Accept: 'text/event-stream', Authorization: `Bearer ${f.descriptor.token}` },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'read' } }),
+  });
+  assert.equal(pending.status, 200);
+  const call = f.calls[0];
+  f.bridge.markEmitted(call.id);
+  controller.abort();
+  assert.equal(await disconnected, call.id);
+  assert.throws(() => f.bridge.deliver([{ toolCallId: call.id, content: [] }]), { code: 'TRANSPORT' });
+  assert.equal(f.calls.length, 1);
+});
 test('unknown tools and invalid argument shapes never produce host calls', async t => {
   const f = await fixture(t);
   for (const params of [{ name: 'other', arguments: {} }, { name: 'read', arguments: [] }]) {
@@ -42,7 +59,7 @@ test('unknown tools and invalid argument shapes never produce host calls', async
 });
 test('malformed JSON and excessive body are bounded', async t => {
   const f = await fixture(t);
-  const response = await fetch(f.descriptor.url, { method: 'POST', headers: { Authorization: f.descriptor.headers[0].value }, body: 'not JSON' });
+  const response = await fetch(f.descriptor.url, { method: 'POST', headers: { Authorization: `Bearer ${f.descriptor.token}` }, body: 'not JSON' });
   assert.equal(response.status, 400);
   f.bridge.maxFrameBytes = 10;
   const large = await f.request('tools/list', {}); assert.equal(large.status, 413);
@@ -70,7 +87,7 @@ test('revised schemas notify on held SSE call before real result plus tagged con
 });
 test('GET SSE carries one schema notification, not a broadcast', { timeout: 3000 }, async t => {
   const f = await fixture(t); const controller = new AbortController();
-  const open = () => fetch(f.descriptor.url, { signal: controller.signal, headers: { Accept: 'text/event-stream', Authorization: f.descriptor.headers[0].value } });
+  const open = () => fetch(f.descriptor.url, { signal: controller.signal, headers: { Accept: 'text/event-stream', Authorization: `Bearer ${f.descriptor.token}` } });
   const stream = await open(); const second = await open();
   t.after(() => controller.abort()); assert.equal(stream.status, 200); assert.equal(second.status, 200);
   const writes = [0, 0];

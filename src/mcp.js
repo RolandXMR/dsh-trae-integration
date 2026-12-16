@@ -45,7 +45,7 @@ export class ToolBridge {
       throw failure('DSH tool bridge closed during startup.', 'STREAM_CLOSED');
     }
     this.port = this.server.address().port;
-    return { type: 'http', name: 'dsh', url: `http://127.0.0.1:${this.port}/mcp`, headers: [{ name: 'Authorization', value: `Bearer ${this.token}` }] };
+    return { url: `http://127.0.0.1:${this.port}/mcp`, token: this.token };
   }
   async handle(req, res) {
     const expected = Buffer.from(`Bearer ${this.token}`);
@@ -132,6 +132,9 @@ export class ToolBridge {
     if (this.closed) throw failure('DSH tool bridge already closed.', 'STREAM_CLOSED');
     const expected = [...this.pending].filter(([, item]) => item.emitted);
     if (!expected.length) throw failure('No parked DSH tool calls to resume.', 'INVALID_REPLAY_STATE');
+    if (expected.some(([, item]) => !item.writable())) {
+      throw failure('The TRAE MCP response stream closed before the DSH tool result could be delivered.', 'TRANSPORT');
+    }
     const byId = new Map(results.map(item => [item.toolCallId, item]));
     if (results.length !== expected.length || byId.size !== results.length || expected.some(([id]) => !byId.has(id))
       || results.some(item => (item.role !== undefined && item.role !== 'tool') || (item.source !== undefined && (item.source.kind !== 'tool' || item.source.callId !== item.toolCallId)))) {

@@ -171,7 +171,7 @@ export function createAdapterClass(Base) {
         if (file !== grant.payload.cliPath) throw failure('The TRAE CLI executable changed. Sign in again to authorize this executable.', 'MISSING_CREDENTIAL');
         connection = await this.open(file, this.options, {}, discoverySignal);
         discoverySignal.throwIfAborted();
-        const session = await connection.newSession(workspacePath(this.options), [], discoverySignal);
+        const session = await connection.newSession(workspacePath(this.options), discoverySignal);
         const roster = modelRoster(session);
         if (!roster.models.length) throw failure('No TRAE CLI models were assigned. Check your enterprise CLI entitlement and model assignments.', 'DISCOVERY_FAILED');
         const details = await inspectModelDetails(connection, session, roster.models, {
@@ -211,7 +211,7 @@ export function createAdapterClass(Base) {
         connection = await this.open(file, this.options, {}, signal, { variant: 'max', model: maxCapable[0].id });
         extra.push(connection);
         signal.throwIfAborted();
-        const session = await connection.newSession(workspacePath(this.options), [], signal);
+        const session = await connection.newSession(workspacePath(this.options), signal);
         const inspected = await inspectModelDetails(connection, session, maxCapable.map(item => ({ id: item.id, name: item.name })), {
           signal, requestTimeoutMs: Math.min(this.options.requestTimeoutMs, 2000),
         });
@@ -327,7 +327,7 @@ export function createAdapterClass(Base) {
       const queue = new EventQueue(this.options.maxFrameBytes);
       const run = { key, nonce: randomUUID(), queue, model: options.model, reasoningEffort: options.reasoningEffort, purpose: options.purpose, prefix: visibleMessages(options.messages), tools: canonical(options.tools ?? []), system: canonical(options.system), lastBlocks: [], closed: false };
       run.close = (error = failure('TRAE run closed.', 'STREAM_CLOSED')) => {
-        if (run.closed) return; run.closed = true;
+        if (run.closed) return; run.closed = true; run.closeError = error;
         clearTimeout(run.idleTimer);
         if (run.session && run.connection && !run.connection.closed) {
           try { run.connection.peer.notify('session/cancel', { sessionId: run.session.sessionId }); } catch { /* Connection already closed. */ }
@@ -349,13 +349,15 @@ export function createAdapterClass(Base) {
         const chars = codePoints(prompt);
         if (chars > TRAE_MAX_INPUT_CHARS) throw inputTooLarge(chars);
         run.bridge = this.makeBridge(options.tools, event => queue.push(event), this.options);
-        run.bridge.onDisconnect = () => run.close(failure('TRAE cancelled a pending DSH tool call before its result arrived.', 'TRANSPORT'));
+        run.bridge.onDisconnect = () => run.close(failure('The TRAE MCP response stream closed before the DSH tool result could be delivered.', 'TRANSPORT'));
         const mcp = options.tools?.length ? await run.bridge.listen() : undefined;
         const grant = await this.authorized();
         const file = await this.findExecutable(this.options);
         if (file !== grant.payload.cliPath) throw failure('The TRAE CLI executable changed. Sign in again.', 'MISSING_CREDENTIAL');
         admit();
         const maxBase = maxBaseId(options.model);
+        const launch = maxBase ? { variant: 'max', model: maxBase } : {};
+        if (mcp) launch.mcp = mcp;
         run.connection = await this.open(file, this.options, {
           notification: (method, params) => {
             if (method !== 'session/update' || !run.session || params?.sessionId !== run.session.sessionId) return;
@@ -371,12 +373,12 @@ export function createAdapterClass(Base) {
           approveTool: (name, sessionId) => Boolean(!run.closed && run.session && !run.bridge?.closed && sessionId === run.session.sessionId && run.bridge?.tools.some(tool => tool.name === name)),
           deniedPermission: () => queue.push({ type: 'error', error: failure('TRAE requested permission outside the permitted DSH tool bridge. Only registered DSH tools in the active session are allowed.', 'UNSUPPORTED_OPTION') }),
           closed: error => run.close(error),
-        }, signal, maxBase ? { variant: 'max', model: maxBase } : {});
+        }, signal, launch);
         admit();
         if (mcp && !run.connection.initialize?.agentCapabilities?.mcpCapabilities?.http) {
           throw failure('This TRAE CLI does not support the HTTP MCP tool bridge. Upgrade the official CLI.', 'UNSUPPORTED_OPTION');
         }
-        run.session = await run.connection.newSession(workspacePath(this.options), mcp ? [mcp] : [], signal);
+        run.session = await run.connection.newSession(workspacePath(this.options), signal);
         admit();
         const controls = await selectModel(run.connection, run.session, maxBase ?? options.model, signal);
         admit();
@@ -469,7 +471,9 @@ export function createAdapterClass(Base) {
             yield { type: 'block-start', index, blockType: 'tool-call' };
             yield { type: 'tool-call-delta', index, id: tool.id, name: tool.name, argumentsDelta: tool.arguments };
             yield { type: 'block-end', index: index++, block: tool };
-            run.idleTimer = setTimeout(() => run.close(failure('TRAE parked tool request expired.', 'TIMEOUT')), this.options.parkedTimeoutMs);
+            if (run.closed) throw run.closeError;
+            signal.throwIfAborted();
+            run.idleTimer = setTimeout(() => run.close(failure('TRAE timed out waiting for a DSH tool result.', 'TIMEOUT')), this.options.parkedTimeoutMs);
             run.idleTimer.unref?.();
             parked = true; run.parked = true;
             run.replayState = { response: { bridge: 'dsh-trae-acp', version: 1, runNonce: run.nonce, awaitingTools: true } };

@@ -65,7 +65,7 @@ export async function browserLogin(options, session, dependencies = {}) {
   const connection = await (dependencies.open ?? AcpConnection.open)(file, options, {}, session.signal);
   let roster;
   try {
-    const nativeSession = await connection.newSession(workspacePath(options), [], session.signal);
+    const nativeSession = await connection.newSession(workspacePath(options), session.signal);
     roster = modelRoster(nativeSession);
     if (!roster.models.length) throw failure('TRAE login succeeded, but no CLI models were assigned to this account. Ask your enterprise administrator to enable CLI access and models.', 'DISCOVERY_FAILED');
   } finally { connection.close(); }

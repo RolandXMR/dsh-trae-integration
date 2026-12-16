@@ -16,7 +16,7 @@ function fixture({ noGrant = false, modelEmpty = false, promptReject } = {}) {
   const connections = []; let bridge; let currentGrant = noGrant ? undefined : grant;
   class Bridge {
     constructor(tools, onCall) { this.tools = structuredClone(tools ?? []); this.onCall = onCall; this.pending = new Map(); this.closed = false; }
-    async listen() { return { type: 'http', name: 'dsh', url: 'http://127.0.0.1:1/mcp', headers: [] }; }
+    async listen() { return { url: 'http://127.0.0.1:1/mcp', token: 'fixture-token' }; }
     call(name = 'read', args = {}) { const event = { type: 'tool', id: `call-${this.pending.size}`, name, arguments: JSON.stringify(args) }; this.pending.set(event.id, event); this.onCall(event); }
     markEmitted(id) { this.pending.get(id).emitted = true; }
     deliver(results, update) { const expected = [...this.pending.values()].filter(item => item.emitted); if (JSON.stringify(results.map(item => item.toolCallId)) !== JSON.stringify(expected.map(item => item.id))) throw Object.assign(new Error('Result mismatch'), { code: 'INVALID_REPLAY_STATE' }); this.results = structuredClone(results); this.update = structuredClone(update); this.tools = structuredClone(update?.tools ?? this.tools); for (const result of results) this.pending.delete(result.toolCallId); }
@@ -26,9 +26,9 @@ function fixture({ noGrant = false, modelEmpty = false, promptReject } = {}) {
   const adapter = new Adapter(options, async () => currentGrant, {
     prepareHome: async () => {}, executablePath: async () => options.cliPath,
     makeBridge: (tools, onCall) => (bridge = new Bridge(tools, onCall)),
-    open: async (_file, _options, handlers) => {
-      const connection = { handlers, initialize: { agentCapabilities: { mcpCapabilities: { http: true } } }, closed: false,
-        async newSession(_cwd, mcpServers) { connection.mcpServers = mcpServers; return { sessionId: `native-${connections.length}`, configOptions: [{ id: 'actual-model', category: 'model', type: 'select', currentValue: 'assigned', options: modelEmpty ? [] : [{ value: 'assigned', name: 'Assigned model' }] }] }; },
+    open: async (_file, _options, handlers, _signal, launch) => {
+      const connection = { handlers, launch, initialize: { agentCapabilities: { mcpCapabilities: { http: true } } }, closed: false,
+        async newSession() { return { sessionId: `native-${connections.length}`, configOptions: [{ id: 'actual-model', category: 'model', type: 'select', currentValue: 'assigned', options: modelEmpty ? [] : [{ value: 'assigned', name: 'Assigned model' }] }] }; },
         close(error) { this.closed = true; handlers.closed?.(error); },
         peer: { notify(method, params) { connection.cancel = { method, params }; }, request(method, params, requestOptions) {
           if (method === 'session/set_config_option') {
@@ -83,17 +83,23 @@ test('text/reasoning stream closes blocks and emits exactly one terminal finish'
   assert.equal(chunks.at(-1).reason.kind, 'stop'); assert.equal(chunks.filter(item => item.type === 'finish').length, 1);
   assert.equal(f.adapter.runs.size, 0); assert.equal(connection.closed, true);
 });
-test('MCP tool handoff parks prompt, injects actual logged result and resumes same native prompt', async () => {
+test('MCP tool handoff survives a 600-second DSH wait and resumes the same prompt', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const f = fixture(); const request = callOptions({ tools: [{ name: 'read', description: 'read', parameters: { type: 'object' } }] });
   const { stream, first, connection } = await started(f, request);
   connection.emit('Reading.'); f.bridge.call('read', { file: 'a' });
   const chunks = [(await first).value, ...await collect(stream)];
   assert.equal(chunks.at(-1).reason.kind, 'tool-calls'); assert.equal(connection.closed, false);
+  assert.deepEqual(connection.launch.mcp, { url: 'http://127.0.0.1:1/mcp', token: 'fixture-token' });
+  t.mock.timers.tick(600_000);
+  assert.equal(connection.closed, false);
   const blocks = chunks.filter(item => item.type === 'block-end').map(item => item.block);
   const result = { role: 'tool', toolCallId: 'call-0', content: [{ type: 'text', text: 'host-modified actual result' }] };
   const next = f.adapter.stream(callOptions({ tools: request.tools, messages: [...request.messages, assistant(blocks), result] }));
   const resumed = next.next(); await tick();
   assert.deepEqual(f.bridge.results, [result]); assert.equal(f.connections.length, 1);
+  t.mock.timers.tick(60_000);
+  assert.equal(connection.closed, false);
   connection.emit('Done.'); connection.finish({ stopReason: 'end_turn' });
   const done = [(await resumed).value, ...await collect(next)]; assert.equal(done.at(-1).reason.kind, 'stop');
 });
@@ -153,15 +159,42 @@ test('a parked run closed by native cancellation reports its cause once, without
   const f = fixture(); const request = callOptions({ tools: [{ name: 'read', description: 'read', parameters: {} }] });
   const { stream, first, connection } = await started(f, request); f.bridge.call();
   const chunks = [(await first).value, ...await collect(stream)]; const blocks = chunks.filter(item => item.type === 'block-end').map(item => item.block);
-  // Native code mode terminated its cell while DSH was still running the tool: the bridge reports the disconnect.
-  f.adapter.runs.get('session-1').close(Object.assign(new Error('TRAE cancelled a pending DSH tool call before its result arrived.'), { code: 'TRANSPORT' }));
+  f.bridge.onDisconnect();
   assert.equal(connection.closed, true); assert.equal(f.adapter.runs.size, 0);
   const resume = callOptions({ tools: request.tools, messages: [...request.messages, assistant(blocks), { role: 'tool', toolCallId: 'call-0', content: [] }] });
   const failed = (await collect(f.adapter.stream(resume))).at(-1).reason.failure;
-  assert.equal(failed.code, 'INVALID_REPLAY_STATE'); assert.match(failed.message, /no longer live \(TRAE cancelled a pending DSH tool call before its result arrived\)/u);
+  assert.equal(failed.code, 'INVALID_REPLAY_STATE'); assert.match(failed.message, /no longer live \(The TRAE MCP response stream closed before the DSH tool result could be delivered\)/u);
   assert.equal(f.adapter.lostRuns.size, 0); assert.equal(f.connections.length, 1); assert.equal(f.bridge.results, undefined);
   const again = (await collect(f.adapter.stream(resume))).at(-1).reason.failure.message;
   assert.doesNotMatch(again, /\(/u);
+});
+test('a bridge that closes before the tool step finishes cannot publish a parked run', async () => {
+  const f = fixture();
+  const { stream, first } = await started(f, callOptions({ tools: readTool }));
+  f.bridge.call();
+  assert.equal((await first).value.type, 'block-start');
+  assert.equal((await stream.next()).value.type, 'tool-call-delta');
+  assert.equal((await stream.next()).value.type, 'block-end');
+  f.bridge.onDisconnect();
+
+  const chunks = await collect(stream);
+  assert.equal(chunks.length, 1);
+  assert.equal(chunks[0].reason.failure.code, 'TRANSPORT');
+  assert.equal(f.adapter.runs.size, 0);
+});
+test('a parked run expires at the configured deadline and cannot replay the tool', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = fixture();
+  const { request, connection, logged } = await parkedWithHistory(f, [user('start')]);
+  t.mock.timers.tick(options.parkedTimeoutMs - 1);
+  assert.equal(connection.closed, false);
+  t.mock.timers.tick(1);
+  assert.equal(connection.closed, true);
+  const result = { role: 'tool', toolCallId: 'call-0', content: [] };
+  const failed = (await collect(f.adapter.stream({ ...request, messages: [...request.messages, logged, result] }))).at(-1);
+  assert.equal(failed.reason.failure.code, 'INVALID_REPLAY_STATE');
+  assert.match(failed.reason.failure.message, /timed out waiting for a DSH tool result/u);
+  assert.equal(f.connections.length, 1);
 });
 test('a long agentic turn is not cut by an absolute native prompt timeout; a failed continuation explains the retry', async () => {
   const f = fixture(); const request = callOptions({ tools: [{ name: 'read', description: 'read', parameters: {} }] });
@@ -568,7 +601,7 @@ test('DSH compaction runs natively on the TRAE model, tool-free, beside a parked
   const f = fixture(); const main = await started(f, callOptions({ tools: readTool })); f.bridge.call(); await main.first; await collect(main.stream);
   const request = Object.freeze(summarize([user('hello')]));
   const { stream, first, connection } = await started(f, request);
-  assert.ok(f.adapter.runs.has('compaction:session-1')); assert.deepEqual(connection.mcpServers, []); assert.deepEqual(f.bridge.tools, []);
+  assert.ok(f.adapter.runs.has('compaction:session-1')); assert.equal(connection.launch.mcp, undefined); assert.deepEqual(f.bridge.tools, []);
   const prompt = JSON.parse(connection.promptParams.prompt[0].text);
   assert.match(prompt.instruction, /summarization request/); assert.match(prompt.instruction, /under 100 tokens/); assert.doesNotMatch(prompt.instruction, /dsh MCP/);
   connection.emit('Thinking', 'agent_thought_chunk'); connection.emit('## Summary');
@@ -599,7 +632,7 @@ test('an uncapped compaction is still tool-free and never trips the lost-run che
   const history = [user('go'), { role: 'assistant', source: { provider: 'trae-cn-enterprise' }, content: [{ type: 'tool-call', id: 'c1', name: 'read', arguments: '{}' }] }];
   const { maxTokens, ...uncapped } = summarize(history);
   const { stream, first, connection } = await started(f, uncapped);
-  assert.deepEqual(connection.mcpServers, []);
+  assert.equal(connection.launch.mcp, undefined);
   const prompt = JSON.parse(connection.promptParams.prompt[0].text);
   assert.match(prompt.instruction, /summarization request/); assert.doesNotMatch(prompt.instruction, /tokens\./);
   connection.emit('## Summary'); connection.finish({ stopReason: 'end_turn' });

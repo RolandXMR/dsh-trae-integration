@@ -73,12 +73,12 @@ export function stopChild(child) {
   timer.unref(); // Bounded; never keeps a disposable probe process alive.
 }
 
-export function launchCli(file, options, args, spawnImpl = spawn) {
+export function launchCli(file, options, args, { env, spawnImpl = spawn } = {}) {
   return spawnImpl(file, [...baseArgs(options), ...args], {
     shell: false,
     detached: process.platform !== 'win32',
     cwd: workspacePath(options),
-    env: cliEnvironment(options),
+    env: { ...cliEnvironment(options), ...env },
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
   });

@@ -34,11 +34,20 @@ export function permissionOutcome(params, handlers = {}) {
   return reject ? { outcome: { outcome: 'selected', optionId: reject.optionId } } : { outcome: { outcome: 'cancelled' } };
 }
 
+const MCP_TOKEN_ENV = 'DSH_TRAE_MCP_TOKEN';
+
+function mcpServerConfig(mcp, parkedTimeoutMs) {
+  // TRAE starts its timer before DSH parks the tool step. Give DSH time to expire first.
+  const timeoutSeconds = Math.ceil((parkedTimeoutMs + 30_000) / 1000);
+  return `{dsh={url=${JSON.stringify(mcp.url)}, bearer_token_env_var="${MCP_TOKEN_ENV}", tool_timeout_sec=${timeoutSeconds}}}`;
+}
+
 /** The pinned `acp serve` command line. Every `-c` override must be a key this CLI accepts. */
-export function acpServeArgs(launch = {}) {
+export function acpServeArgs(launch = {}, parkedTimeoutMs) {
   const variant = launch.variant === 'max'
     ? ['-c', 'model_backend_variant="max"', '-c', `model=${JSON.stringify(launch.model)}`] : [];
-  return [...variant, '-c', 'default_permissions=":read-only"', '-c', 'approval_policy="on-request"',
+  const mcp = launch.mcp ? ['-c', `mcp_servers=${mcpServerConfig(launch.mcp, parkedTimeoutMs)}`] : [];
+  return [...variant, ...mcp, '-c', 'default_permissions=":read-only"', '-c', 'approval_policy="on-request"',
     '-c', 'features.memories=false', '-c', 'memories.generate_memories=false', '-c', 'memories.use_memories=false',
     ...NATIVE_FEATURES_OFF.flatMap(feature => ['--disable', feature]), 'acp', 'serve', ...DISALLOWED_TOOLS.flatMap(tool => ['--disallowed-tool', tool])];
 }
@@ -68,8 +77,10 @@ export class AcpConnection {
     if (launch.variant !== undefined && (launch.variant !== 'max' || !boundedString(launch.model, 256))) {
       throw failure('Invalid TRAE backend variant request.', 'INVALID_REQUEST');
     }
-    const args = acpServeArgs(launch);
-    const connection = new AcpConnection(launchCli(file, options, args), options, handlers);
+    const args = acpServeArgs(launch, options.parkedTimeoutMs);
+    // A per-run token is inherited only by this child, never embedded in the command line or written to disk.
+    const env = launch.mcp ? { [MCP_TOKEN_ENV]: launch.mcp.token } : undefined;
+    const connection = new AcpConnection(launchCli(file, options, args, { env }), options, handlers);
     try {
       connection.initialize = await connection.peer.request('initialize', {
         protocolVersion: 1,
@@ -80,8 +91,9 @@ export class AcpConnection {
       return connection;
     } catch (error) { connection.close(error); throw error; }
   }
-  async newSession(cwd, mcpServers, signal) {
-    const result = await this.peer.request('session/new', { cwd, mcpServers }, { signal });
+  async newSession(cwd, signal) {
+    // ACP session-provided servers replace the configured server and drop its tool timeout.
+    const result = await this.peer.request('session/new', { cwd, mcpServers: [] }, { signal });
     if (typeof result?.sessionId !== 'string' || !result.sessionId) throw failure('TRAE returned an invalid ACP session.', 'INVALID_RESPONSE');
     return result;
   }

@@ -192,4 +192,12 @@ test('acp serve pins only accepted global overrides before the subcommand', () =
   assert.ok(overrides.every(index => index < args.indexOf('acp')), 'global -c precedes the subcommand');
   const max = acpServeArgs({ variant: 'max', model: 'GPT-6.1-Sol' });
   assert.deepEqual(max.slice(0, 4), ['-c', 'model_backend_variant="max"', '-c', 'model="GPT-6.1-Sol"']);
+  assert.ok(!args.some(item => item.startsWith('mcp_servers=')));
+});
+
+test('the configured DSH MCP server gets its own tool deadline without a token in argv', () => {
+  const mcp = { url: 'http://127.0.0.1:1234/mcp', token: 'fixture-secret' };
+  const args = acpServeArgs({ mcp }, 660_001);
+  assert.ok(args.includes('mcp_servers={dsh={url="http://127.0.0.1:1234/mcp", bearer_token_env_var="DSH_TRAE_MCP_TOKEN", tool_timeout_sec=691}}'));
+  assert.ok(!args.join(' ').includes(mcp.token));
 });
