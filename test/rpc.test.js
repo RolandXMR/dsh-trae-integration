@@ -168,6 +168,12 @@ test('keeps only a bounded machine reason from a remote RPC error', async (t) =>
     await pending;
   }
   assert.deepEqual(reasons, ['input_too_large', undefined, undefined]);
+  const reported = peer.request('session/prompt', {}).catch(error => error);
+  input.write(JSON.stringify({ jsonrpc: '2.0', id: frames.at(-1).id,
+    error: { code: -32000, message: 'Context window exceeded: SECRET' } }) + '\n');
+  const error = await reported;
+  assert.equal(error.contextOverflow, true);
+  assert.doesNotMatch(error.message, /SECRET/u);
 });
 
 test('timeout cleans pending state and signal listeners; late reply is ignored', async (t) => {

@@ -430,7 +430,7 @@ test('exact-route context window and per-model reasoning efforts are advertised;
   assert.deepEqual(f.adapter.modelDetails[0].reasoningEfforts, ['low', 'medium', 'high']);
   assert.deepEqual(resolved.reasoning, { efforts: [{ id: 'low', name: 'Low' }, { id: 'medium', name: 'Medium' }, { id: 'high', name: 'High' }], defaultEffort: 'medium' });
   assert.doesNotMatch(JSON.stringify(models), /context|supportsMaxMode|loadPercent|SECRET/u);
-  assert.deepEqual(resolved.context, { contextWindow: 200_000 }); assert.doesNotMatch(JSON.stringify(resolved), /maxContext|supportsMaxMode|loadPercent|SECRET/u);
+  assert.deepEqual(resolved.context, { contextWindow: TRAE_BRIDGE_CONTEXT_TOKENS }); assert.doesNotMatch(JSON.stringify(resolved), /maxContext|supportsMaxMode|loadPercent|SECRET/u);
   assert.equal(f.connections.length, 2); assert.ok(f.connections.every(connection => connection.promptParams === undefined));
 });
 test('uninspected or effort-less models advertise no reasoning', async () => {
@@ -526,9 +526,9 @@ test('MAX-capable models get an additional @max catalog entry with the MAX conte
   const [base, max] = f.adapter.modelDetails;
   assert.equal(base.contextWindow, 200_000); assert.equal(max.contextWindow, 1_000_000); assert.equal(max.supportsMaxMode, undefined); assert.equal(max.maxContextWindow, undefined);
   assert.equal((await f.adapter.resolveModel(PROVIDER, 'assigned@max')).id, 'assigned@max');
-  assert.deepEqual((await f.adapter.resolveModel(PROVIDER, 'assigned')).context, { contextWindow: 200_000 });
+  assert.deepEqual((await f.adapter.resolveModel(PROVIDER, 'assigned')).context, { contextWindow: TRAE_BRIDGE_CONTEXT_TOKENS });
   // The 1M MAX token window is clamped to the character-cap-derived bridge budget so DSH compacts in time.
-  assert.equal(TRAE_BRIDGE_CONTEXT_TOKENS, 209_715);
+  assert.equal(TRAE_BRIDGE_CONTEXT_TOKENS, 174_762);
   assert.deepEqual((await f.adapter.resolveModel(PROVIDER, 'assigned@max')).context, { contextWindow: TRAE_BRIDGE_CONTEXT_TOKENS });
   // The raw CLI window is still retained for the settings roster.
   assert.equal(max.contextWindow, 1_000_000);
@@ -538,7 +538,7 @@ test('MAX-capable models get an additional @max catalog entry with the MAX conte
 test('resolved context is clamped to the character-cap bridge budget; smaller token windows pass through', async () => {
   const f = fixture();
   await f.adapter.listModels(PROVIDER);
-  const cases = [[1_000_000, TRAE_BRIDGE_CONTEXT_TOKENS], [800_000, TRAE_BRIDGE_CONTEXT_TOKENS], [TRAE_BRIDGE_CONTEXT_TOKENS + 1, TRAE_BRIDGE_CONTEXT_TOKENS], [200_000, 200_000]];
+  const cases = [[1_000_000, TRAE_BRIDGE_CONTEXT_TOKENS], [800_000, TRAE_BRIDGE_CONTEXT_TOKENS], [TRAE_BRIDGE_CONTEXT_TOKENS + 1, TRAE_BRIDGE_CONTEXT_TOKENS], [116_000, 116_000], [undefined, TRAE_BRIDGE_CONTEXT_TOKENS]];
   for (const [raw, expected] of cases) {
     f.adapter.modelDetails = [{ id: 'assigned', name: 'Assigned', reasoningInspection: 'uninspected', contextWindow: raw }];
     assert.deepEqual((await f.adapter.resolveModel(PROVIDER, 'assigned')).context, { contextWindow: expected }, `raw ${raw}`);
@@ -624,6 +624,45 @@ test('DSH compaction runs natively on the TRAE model, tool-free, beside a parked
   assert.equal(connection.closed, true); assert.equal(main.connection.closed, false); assert.ok(f.adapter.runs.has('session-1')); f.adapter.dispose();
 });
 
+test('oversized compaction summarizes balanced chunks before committing a final summary', { timeout: 5000 }, async () => {
+  const f = fixture();
+  const text = String.fromCharCode(92).repeat(300_000);
+  const call = assistant([{ type: 'tool-call', id: 'call-1', name: 'read', arguments: '{}' }]);
+  const result = { role: 'tool', toolCallId: 'call-1', content: [{ type: 'text', text: 'file contents' }] };
+  const request = summarize([systemPrompt, user(text), call, result, user(text)]);
+  assert.ok(transcript(request).length > TRAE_MAX_INPUT_CHARS);
+  const done = collect(f.adapter.stream(request));
+  const sent = [];
+  for (const answer of ['first half', 'second half', '## Final checkpoint']) {
+    while (!f.connections[sent.length]?.promptParams) await tick();
+    const connection = f.connections[sent.length];
+    const prompt = connection.promptParams.prompt[0].text;
+    assert.ok(prompt.length <= TRAE_MAX_INPUT_CHARS);
+    assert.equal(connection.launch.mcp, undefined);
+    sent.push(JSON.parse(prompt).messages);
+    connection.emit(answer);
+    connection.finish({ stopReason: 'end_turn', usage: { outputTokens: 10 } });
+  }
+  const chunks = await done;
+  assert.equal(chunks.at(-1).reason.kind, 'stop');
+  assert.deepEqual(chunks.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text), ['## Final checkpoint']);
+  assert.ok(sent.every(messages => messages[0].role === 'system'));
+  const pair = sent.slice(0, 2).find(messages => messages.some(message => message.role === 'tool'));
+  assert.ok(pair.some(message => message.content.some(block => block.id === 'call-1')));
+  assert.deepEqual(sent[2].slice(1, -1).map(message => message.content[0].text), ['first half', 'second half']);
+  assert.deepEqual(sent[2].at(-1).content, request.messages.at(-1).content);
+  assert.equal(f.adapter.runs.size, 0);
+});
+
+test('ordinary one-step ACP usage is forwarded when both counters are available', async () => {
+  const f = fixture();
+  const { stream, first, connection } = await started(f, callOptions());
+  connection.emit('Done');
+  connection.finish({ stopReason: 'end_turn', usage: { inputTokens: 30, outputTokens: 4 } });
+  const chunks = [(await first).value, ...await collect(stream)];
+  assert.deepEqual(chunks.at(-2), { type: 'usage', usage: { inputTokens: 30, outputTokens: 4 } });
+});
+
 test('a native compaction over the requested cap, or without reported output tokens, fails without truncation', async () => {
   for (const [usage, pattern] of [[{ outputTokens: 101 }, /101 output tokens, over the requested cap of 100/], [undefined, /could not be verified/]]) {
     const f = fixture(); const { stream, first, connection } = await started(f, summarize([user('hello')]));
@@ -705,6 +744,7 @@ test('a conversation over the TRAE CLI input limit fails as a context overflow b
 test('a CLI input_too_large rejection is a context overflow; other JSON-RPC rejections name their code', async () => {
   for (const [error, code, pattern] of [
     [Object.assign(new Error('Invalid JSON-RPC message.'), { code: 'INVALID_RESPONSE', rpcCode: -32602, rpcReason: 'input_too_large' }), 'CONTEXT_WINDOW_EXCEEDED', /over its input limit/u],
+    [Object.assign(new Error('Invalid JSON-RPC message.'), { code: 'INVALID_RESPONSE', rpcCode: -32000, contextOverflow: true }), 'CONTEXT_WINDOW_EXCEEDED', /over its input limit/u],
     [Object.assign(new Error('Invalid JSON-RPC message.'), { code: 'INVALID_RESPONSE', rpcCode: -32603 }), 'INVALID_REQUEST', /JSON-RPC error -32603/u],
   ]) {
     const f = fixture({ promptReject: error });

@@ -273,9 +273,11 @@ export class JsonRpcPeer {
     if (hasError) {
       const error = failure('INVALID_RESPONSE');
       error.rpcCode = message.error.code;
-      // Keep only the CLI's bounded machine reason; never forward free-form provider error text.
+      // Keep only the bounded machine reason and classify context overflow without forwarding provider text.
       const reason = message.error.data?.input_error_code;
       if (typeof reason === 'string' && /^[a-z_]{1,64}$/u.test(reason)) error.rpcReason = reason;
+      error.contextOverflow = error.rpcReason === 'context_length_exceeded' || error.rpcReason === 'context_window_exceeded'
+        || /\bcontext[\s_-](?:length|window)[\s_-](?:is[\s_-])?(?:exceeded|overflow)|\b(?:maximum|max) (?:allowed )?context (?:length|window)\b/iu.test(message.error.message);
       pending.settle(error);
     } else {
       pending.settle(null, message.result);

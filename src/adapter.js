@@ -40,24 +40,22 @@ const leadingSystem = messages => (messages[0]?.role === 'system' ? 1 : 0);
 // (1,048,577 ASCII chars -> -32602 input_too_large max_chars=1048576; a 2.4 MB / 600k-code-point
 // emoji prompt passes the guard and reaches the model), so it is a character cap, not a token window.
 export const TRAE_MAX_INPUT_CHARS = 1_048_576;
-// DSH's token meter prices content at a fixed 4 characters/token (dsh-token-meter estimate.js). The
-// plugin serializes the whole transcript as one JSON prompt, whose repeated keys and double-escaped tool
-// arguments run denser still: a tool-heavy 1.9M-char failure measured ~4.74 prompt chars per meter
-// token. 5 is a conservative ceiling for that framing. The CLI character cap therefore binds at only
-// ~210k meter tokens even for 1M-token @max routes; reporting the CLI token window alone let DSH's
-// 0.8 pressure threshold (~800k) never fire before the character cap. This is the adapter-owned
-// request capacity used to size compaction; the model's nominal window stays visible in the TRAE
-// settings roster (contextWindow/maxContextWindow from the CLI).
-export const TRAE_BRIDGE_CONTEXT_TOKENS = Math.floor(TRAE_MAX_INPUT_CHARS / 5);
+// Allow room for JSON framing and escaping over DSH's four-character estimate.
+// The exact serialized size still governs admission and oversized summaries.
+export const TRAE_BRIDGE_CONTEXT_TOKENS = Math.floor(TRAE_MAX_INPUT_CHARS / 6);
 const inputTooLarge = chars => failure(`The DSH conversation is ${chars} characters, over the TRAE CLI input limit of ${TRAE_MAX_INPUT_CHARS}: context window exceeded. Compact the session, or start a new one.`, 'CONTEXT_WINDOW_EXCEEDED');
 const codePoints = text => { let count = 0; for (const _ of text) count += 1; return count; };
 
-export function transcript(options) {
-  for (const message of options.messages) for (const block of message.content ?? []) {
+function validateContent(messages) {
+  for (const message of messages) for (const block of message.content ?? []) {
     if (!['text', 'reasoning', 'tool-call', 'tool-addition', 'tool-removal'].includes(block.type)) {
       throw failure('TRAE ACP bridge currently supports text conversation content only.', 'UNSUPPORTED_CONTENT');
     }
   }
+}
+
+export function transcript(options) {
+  validateContent(options.messages);
   const compaction = nativeCompaction(options);
   const messages = visibleMessages(options.messages);
   // A summary needs what was said and done, not hidden reasoning: dropping it keeps long histories within the input limit.
@@ -79,6 +77,24 @@ export function transcript(options) {
     messages,
   });
 }
+
+function balancedMidpoint(messages) {
+  const pending = new Set();
+  let boundary = 0;
+  const midpoint = messages.length / 2;
+  for (let index = 0; index < messages.length - 1; index++) {
+    const message = messages[index];
+    if (message.role === 'assistant') {
+      for (const block of message.content) if (block.type === 'tool-call') pending.add(block.id);
+    }
+    if (message.role === 'tool') pending.delete(message.toolCallId);
+    const next = index + 1;
+    if (pending.size === 0 && (!boundary || Math.abs(next - midpoint) < Math.abs(boundary - midpoint))) boundary = next;
+  }
+  return boundary;
+}
+
+const summaryText = text => ({ role: 'user', content: [{ type: 'text', text }] });
 
 /**
  * DSH may compact history between the steps of an open turn. Its checkpoint replaces a leading span (after any
@@ -109,7 +125,7 @@ function safeFinish(error, signal) {
     STREAM_CLOSED: 'TRAE CLI closed its stream before completion.',
     ABORTED: 'TRAE request cancelled.',
   };
-  if (!aborted && error?.rpcReason === 'input_too_large') {
+  if (!aborted && (error?.rpcReason === 'input_too_large' || error?.contextOverflow)) {
     return { type: 'finish', reason: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED', message: `TRAE rejected the DSH conversation as over its input limit: context window exceeded. Compact the session, or start a new one.` } } };
   }
   if (!aborted && Number.isSafeInteger(error?.rpcCode) && error.rpcCode !== -32000) {
@@ -261,14 +277,9 @@ export function createAdapterClass(Base) {
       const { badge: _badge, ...resolved } = structuredClone(info);
       // Only efforts the CLI itself offered for this exact model, in the CLI's order.
       const details = this.modelDetails.find(item => item.id === model);
-      // DSH needs the route capacity to size and compact history (e.g. when switching models). Start from
-      // the CLI-reported window for this variant (standard, or MAX for `<id>@max`), but never advertise more
-      // than the character cap lets this bridge send in one prompt: otherwise pressure compaction targets
-      // the model token window and the CLI rejects the transcript first. The raw window remains on
-      // modelDetails for the settings roster.
-      if (Number.isSafeInteger(details?.contextWindow) && details.contextWindow > 0) {
-        resolved.context = { contextWindow: Math.min(details.contextWindow, TRAE_BRIDGE_CONTEXT_TOKENS) };
-      }
+      // Keep the nominal window in the UI and give DSH a bridge budget even when the CLI omits it.
+      const window = details?.contextWindow ?? TRAE_BRIDGE_CONTEXT_TOKENS;
+      resolved.context = { contextWindow: Math.min(window, TRAE_BRIDGE_CONTEXT_TOKENS) };
       if (details?.reasoningInspection === 'inspected' && details.reasoningEfforts?.length) {
         resolved.reasoning = { efforts: details.reasoningEfforts.map(id => ({ id, name: effortName(id) })),
           ...(details.defaultReasoningEffort ? { defaultEffort: details.defaultReasoningEffort } : {}) };
@@ -292,7 +303,7 @@ export function createAdapterClass(Base) {
       if (run.model !== options.model || run.purpose !== options.purpose || run.reasoningEffort !== options.reasoningEffort) {
         throw failure('TRAE parked run cannot resume after model, reasoning effort or request purpose changed.', 'INVALID_REPLAY_STATE');
       }
-      transcript(options); // Validate all new content before any MCP result is released.
+      validateContent(options.messages);
       const messages = alignCompacted(run, options.messages);
       const prefix = visibleMessages(messages.slice(0, run.prefix.length));
       // The installed DSH loop replaces its leading system-prompt node on
@@ -346,10 +357,10 @@ export function createAdapterClass(Base) {
       run.prefix = visibleMessages(options.messages); // The actual (possibly compacted) DSH view from now on.
       run.tools = canonical(options.tools ?? []); run.system = canonical(options.system);
     }
-    async startRun(options, key, signal) {
+    async startRun(options, key, signal, prompt) {
       const epoch = this.epoch;
       const queue = new EventQueue(this.options.maxFrameBytes);
-      const run = { key, nonce: randomUUID(), queue, model: options.model, reasoningEffort: options.reasoningEffort, purpose: options.purpose, prefix: visibleMessages(options.messages), tools: canonical(options.tools ?? []), system: canonical(options.system), lastBlocks: [], closed: false };
+      const run = { key, nonce: randomUUID(), queue, model: options.model, reasoningEffort: options.reasoningEffort, purpose: options.purpose, prefix: nativeCompaction(options) ? [] : visibleMessages(options.messages), tools: canonical(options.tools ?? []), system: canonical(options.system), lastBlocks: [], closed: false };
       run.close = (error = failure('TRAE run closed.', 'STREAM_CLOSED')) => {
         if (run.closed) return; run.closed = true; run.closeError = error;
         clearTimeout(run.idleTimer);
@@ -369,9 +380,6 @@ export function createAdapterClass(Base) {
       };
       this.runs.set(key, run); // Own even an initializing run so unload/login can cancel it.
       try {
-        const prompt = transcript(options); // Validate all content before spawning or provider I/O.
-        const chars = codePoints(prompt);
-        if (chars > TRAE_MAX_INPUT_CHARS) throw inputTooLarge(chars);
         run.bridge = this.makeBridge(options.tools, event => queue.push(event), this.options);
         run.bridge.onDisconnect = () => run.close(failure('The TRAE MCP response stream closed before the DSH tool result could be delivered.', 'TRANSPORT'));
         const mcp = options.tools?.length ? await run.bridge.listen() : undefined;
@@ -415,6 +423,47 @@ export function createAdapterClass(Base) {
         return run;
       } catch (error) { run.connection?.close(error); run.close(error); throw error; }
     }
+    async #summarizeOversized(request, signal, epoch, originalChars) {
+      const head = leadingSystem(request.messages);
+      const system = request.messages.slice(0, head);
+      const history = request.messages.slice(head, -1);
+      const instruction = request.messages.at(-1);
+      const partialInstruction = summaryText('Summarize this portion of the conversation. Preserve decisions, errors, file paths, tool outcomes and pending work for the final checkpoint.');
+      const intermediate = { ...request, sessionId: undefined, maxTokens: Math.min(request.maxTokens ?? 8192, 8192), signal };
+      const split = async (messages, chars) => {
+        const boundary = balancedMidpoint(messages);
+        if (!boundary) throw inputTooLarge(chars);
+        const first = await summarize(messages.slice(0, boundary));
+        const second = await summarize(messages.slice(boundary));
+        return [summaryText(first), summaryText(second)];
+      };
+      const summarize = async messages => {
+        signal.throwIfAborted();
+        let part = { ...intermediate, messages: [...system, ...messages, partialInstruction] };
+        const chars = codePoints(transcript(part));
+        if (chars > TRAE_MAX_INPUT_CHARS) {
+          const summaries = await split(messages, chars);
+          part = { ...intermediate, messages: [...system, ...summaries, partialInstruction] };
+          const combinedChars = codePoints(transcript(part));
+          if (combinedChars > TRAE_MAX_INPUT_CHARS) throw inputTooLarge(combinedChars);
+        }
+        if (this.epoch !== epoch) throw failure('TRAE authorization changed during compaction.', 'REGISTRATION_DISPOSED');
+        let text = '';
+        for await (const chunk of this.stream(part)) {
+          if (chunk.type === 'text-delta') text += chunk.text;
+          if (chunk.type === 'finish' && chunk.reason.kind !== 'stop') {
+            const { failure: detail } = chunk.reason;
+            throw failure(detail?.message ?? 'TRAE partial summary was incomplete.', detail?.code ?? 'UNSUPPORTED_OPTION');
+          }
+        }
+        if (!text.trim()) throw failure('TRAE produced an empty partial summary.', 'EMPTY_RESPONSE');
+        return text;
+      };
+      if (instruction?.role !== 'user') throw inputTooLarge(originalChars);
+      const summaries = await split(history, originalChars);
+      return transcript({ ...request, messages: [...system, ...summaries, instruction] });
+    }
+
     async *stream(options) {
       const identity = options.sessionId ?? `oneshot_${randomUUID()}`;
       const key = auxiliaryPurpose(options.purpose) ? `${options.purpose}:${identity}` : identity;
@@ -464,10 +513,19 @@ export function createAdapterClass(Base) {
           }
           if (this.runs.size >= this.options.maxParkedRuns) throw failure('Too many parked TRAE sessions. Finish or cancel an existing session first.', 'INVALID_REQUEST');
           this.lostRuns.delete(key);
-          run = await this.startRun(request, key, signal);
+          let prompt = transcript(request);
+          let chars = codePoints(prompt);
+          if (compaction && chars > TRAE_MAX_INPUT_CHARS) {
+            prompt = await this.#summarizeOversized(request, signal, epoch, chars);
+            chars = codePoints(prompt);
+            if (this.epoch !== epoch) throw failure('TRAE authorization changed during compaction.', 'REGISTRATION_DISPOSED');
+          }
+          if (chars > TRAE_MAX_INPUT_CHARS) throw inputTooLarge(chars);
+          run = await this.startRun(request, key, signal, prompt);
         }
         abort = () => run.close(failure('TRAE request cancelled.', 'ABORTED'));
         signal.addEventListener('abort', abort, { once: true });
+        const resumed = run.replayState !== undefined;
         let index = 0; let block; let outputBytes = 0; const blocks = [];
         const endBlock = () => {
           if (!block) return undefined;
@@ -515,6 +573,12 @@ export function createAdapterClass(Base) {
               const used = event.result?.usage?.outputTokens;
               if (!Number.isSafeInteger(used) || used < 0) throw failure('TRAE did not report output tokens, so the compaction output cap could not be verified; the summary was discarded.', 'UNSUPPORTED_OPTION');
               if (used > options.maxTokens) throw failure(`TRAE compaction produced ${used} output tokens, over the requested cap of ${options.maxTokens}; the summary was discarded, not truncated.`, 'UNSUPPORTED_OPTION');
+            }
+            // A resumed ACP prompt can report totals spanning several DSH steps, so it
+            // cannot serve as the latest step's context-meter sample.
+            const { inputTokens, outputTokens } = event.result.usage ?? {};
+            if (!resumed && [inputTokens, outputTokens].every(count => Number.isSafeInteger(count) && count >= 0)) {
+              yield { type: 'usage', usage: { inputTokens, outputTokens } };
             }
             yield { type: 'finish', reason: { kind: reason === 'max_tokens' ? 'max-tokens' : 'stop' } }; return;
           }
