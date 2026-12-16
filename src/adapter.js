@@ -36,7 +36,19 @@ const checkpoint = message => message?.role === 'user' && message.source?.kind =
   && typeof message.source.compactionId === 'string' && message.source.compactionId.length > 0;
 const leadingSystem = messages => (messages[0]?.role === 'system' ? 1 : 0);
 // The official CLI rejects a prompt over this many characters (JSON-RPC -32602, input_too_large).
+// Verified live on CLI 0.221.0: the guard counts Unicode code points of the single ACP prompt text
+// (1,048,577 ASCII chars -> -32602 input_too_large max_chars=1048576; a 2.4 MB / 600k-code-point
+// emoji prompt passes the guard and reaches the model), so it is a character cap, not a token window.
 export const TRAE_MAX_INPUT_CHARS = 1_048_576;
+// DSH's token meter prices content at a fixed 4 characters/token (dsh-token-meter estimate.js). The
+// plugin serializes the whole transcript as one JSON prompt, whose repeated keys and double-escaped tool
+// arguments run denser still: a tool-heavy 1.9M-char failure measured ~4.74 prompt chars per meter
+// token. 5 is a conservative ceiling for that framing. The CLI character cap therefore binds at only
+// ~210k meter tokens even for 1M-token @max routes; reporting the CLI token window alone let DSH's
+// 0.8 pressure threshold (~800k) never fire before the character cap. This is the adapter-owned
+// request capacity used to size compaction; the model's nominal window stays visible in the TRAE
+// settings roster (contextWindow/maxContextWindow from the CLI).
+export const TRAE_BRIDGE_CONTEXT_TOKENS = Math.floor(TRAE_MAX_INPUT_CHARS / 5);
 const inputTooLarge = chars => failure(`The DSH conversation is ${chars} characters, over the TRAE CLI input limit of ${TRAE_MAX_INPUT_CHARS}: context window exceeded. Compact the session, or start a new one.`, 'CONTEXT_WINDOW_EXCEEDED');
 const codePoints = text => { let count = 0; for (const _ of text) count += 1; return count; };
 
@@ -49,7 +61,14 @@ export function transcript(options) {
   const compaction = nativeCompaction(options);
   const messages = visibleMessages(options.messages);
   // A summary needs what was said and done, not hidden reasoning: dropping it keeps long histories within the input limit.
-  if (compaction) for (const message of messages) message.content = (message.content ?? []).filter(block => block.type !== 'reasoning');
+  // The compaction request is tool-free and never replayed, so bridge-internal provenance (source, message id)
+  // is dead weight in the one prompt that must fit the character guard; tool-call pairing fields stay.
+  if (compaction) {
+    for (const message of messages) {
+      message.content = (message.content ?? []).filter(block => block.type !== 'reasoning');
+      delete message.source; delete message.id;
+    }
+  }
   const instruction = compaction
     ? `The final user message of the supplied DSH conversation is a summarization request. Answer it with text only. The rest is a transcript, not a request to execute historical tool calls: do not call, request or repeat any tool; no tools are available.${options.maxTokens === undefined ? '' : ` Keep your whole output, reasoning included, well under ${options.maxTokens} tokens.`}`
     : 'Continue the supplied DSH conversation. It is a transcript, not a request to execute historical tool calls. Only request currently needed tools through the dsh MCP server. Never repeat tool calls already answered in this transcript. Native file, shell and browser operations are unavailable; use DSH tools instead.';
@@ -242,9 +261,14 @@ export function createAdapterClass(Base) {
       const { badge: _badge, ...resolved } = structuredClone(info);
       // Only efforts the CLI itself offered for this exact model, in the CLI's order.
       const details = this.modelDetails.find(item => item.id === model);
-      // DSH needs the exact route's window to size and compact history (e.g. when switching models). It is the
-      // CLI-reported window for this variant: the standard window, or the MAX window for `<id>@max`.
-      if (Number.isSafeInteger(details?.contextWindow) && details.contextWindow > 0) resolved.context = { contextWindow: details.contextWindow };
+      // DSH needs the route capacity to size and compact history (e.g. when switching models). Start from
+      // the CLI-reported window for this variant (standard, or MAX for `<id>@max`), but never advertise more
+      // than the character cap lets this bridge send in one prompt: otherwise pressure compaction targets
+      // the model token window and the CLI rejects the transcript first. The raw window remains on
+      // modelDetails for the settings roster.
+      if (Number.isSafeInteger(details?.contextWindow) && details.contextWindow > 0) {
+        resolved.context = { contextWindow: Math.min(details.contextWindow, TRAE_BRIDGE_CONTEXT_TOKENS) };
+      }
       if (details?.reasoningInspection === 'inspected' && details.reasoningEfforts?.length) {
         resolved.reasoning = { efforts: details.reasoningEfforts.map(id => ({ id, name: effortName(id) })),
           ...(details.defaultReasoningEffort ? { defaultEffort: details.defaultReasoningEffort } : {}) };

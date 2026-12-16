@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { TRAE_MAX_INPUT_CHARS, createAdapterClass, transcript } from '../src/adapter.js';
+import { TRAE_BRIDGE_CONTEXT_TOKENS, TRAE_MAX_INPUT_CHARS, createAdapterClass, transcript } from '../src/adapter.js';
 import { permissionOutcome } from '../src/acp.js';
 import { PROVIDER, resolveOptions } from '../src/options.js';
 
@@ -527,9 +527,22 @@ test('MAX-capable models get an additional @max catalog entry with the MAX conte
   assert.equal(base.contextWindow, 200_000); assert.equal(max.contextWindow, 1_000_000); assert.equal(max.supportsMaxMode, undefined); assert.equal(max.maxContextWindow, undefined);
   assert.equal((await f.adapter.resolveModel(PROVIDER, 'assigned@max')).id, 'assigned@max');
   assert.deepEqual((await f.adapter.resolveModel(PROVIDER, 'assigned')).context, { contextWindow: 200_000 });
-  assert.deepEqual((await f.adapter.resolveModel(PROVIDER, 'assigned@max')).context, { contextWindow: 1_000_000 });
+  // The 1M MAX token window is clamped to the character-cap-derived bridge budget so DSH compacts in time.
+  assert.equal(TRAE_BRIDGE_CONTEXT_TOKENS, 209_715);
+  assert.deepEqual((await f.adapter.resolveModel(PROVIDER, 'assigned@max')).context, { contextWindow: TRAE_BRIDGE_CONTEXT_TOKENS });
+  // The raw CLI window is still retained for the settings roster.
+  assert.equal(max.contextWindow, 1_000_000);
   assert.doesNotMatch(JSON.stringify(models), /context|supportsMaxMode|loadPercent/u);
   assert.ok(f.connections.every(connection => connection.promptParams === undefined));
+});
+test('resolved context is clamped to the character-cap bridge budget; smaller token windows pass through', async () => {
+  const f = fixture();
+  await f.adapter.listModels(PROVIDER);
+  const cases = [[1_000_000, TRAE_BRIDGE_CONTEXT_TOKENS], [800_000, TRAE_BRIDGE_CONTEXT_TOKENS], [TRAE_BRIDGE_CONTEXT_TOKENS + 1, TRAE_BRIDGE_CONTEXT_TOKENS], [200_000, 200_000]];
+  for (const [raw, expected] of cases) {
+    f.adapter.modelDetails = [{ id: 'assigned', name: 'Assigned', reasoningInspection: 'uninspected', contextWindow: raw }];
+    assert.deepEqual((await f.adapter.resolveModel(PROVIDER, 'assigned')).context, { contextWindow: expected }, `raw ${raw}`);
+  }
 });
 test('models without native MAX support, or a MAX session that cannot start, are not offered', async () => {
   const plain = fixture(); assert.deepEqual((await plain.adapter.listModels(PROVIDER)).map(item => item.id), ['assigned']);
@@ -708,4 +721,16 @@ test('native compaction drops hidden reasoning from its transcript so long histo
   assert.deepEqual(prompt.messages[1].content, [{ type: 'text', text: 'done' }]);
   connection.emit('## Summary'); connection.finish({ stopReason: 'end_turn', usage: { outputTokens: 5 } });
   assert.equal([(await first).value, ...await collect(stream)].at(-1).reason.kind, 'stop'); f.adapter.dispose();
+});
+
+test('compaction transcript drops bridge provenance but keeps tool pairing; normal transcripts keep it', () => {
+  const withProvenance = [
+    { role: 'user', id: 'm1', source: { kind: 'user' }, content: [{ type: 'text', text: 'hello' }] },
+    { role: 'tool', id: 'm2', toolCallId: 'call-1', source: { kind: 'tool' }, content: [{ type: 'text', text: 'result' }] },
+  ];
+  const compact = JSON.parse(transcript({ messages: withProvenance, purpose: 'compaction', maxTokens: 100 }));
+  assert.equal('source' in compact.messages[0], false); assert.equal('id' in compact.messages[0], false);
+  assert.equal(compact.messages[1].toolCallId, 'call-1'); assert.equal('source' in compact.messages[1], false);
+  const normal = JSON.parse(transcript({ messages: withProvenance }));
+  assert.deepEqual(normal.messages[0].source, { kind: 'user' }); assert.equal(normal.messages[0].id, 'm1');
 });
