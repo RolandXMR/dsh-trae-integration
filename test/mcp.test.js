@@ -2,9 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ToolBridge } from '../src/mcp.js';
 
-async function fixture(t) {
+async function fixture(t, options) {
   const calls = [];
-  const bridge = new ToolBridge([{ name: 'read', description: 'Read', parameters: { type: 'object', properties: {} } }], call => calls.push(call));
+  const bridge = new ToolBridge([{ name: 'read', description: 'Read', parameters: { type: 'object', properties: {} } }], call => calls.push(call), options);
   const descriptor = await bridge.listen(); t.after(() => bridge.close());
   const request = async (method, params, extra = {}) => fetch(descriptor.url, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${descriptor.token}`, ...extra }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) });
   return { bridge, descriptor, calls, request };
@@ -65,6 +65,30 @@ test('malformed JSON and excessive body are bounded', async t => {
   const large = await f.request('tools/list', {}); assert.equal(large.status, 413);
 });
 const sseMessages = text => text.split('\n').filter(line => line.startsWith('data: ')).map(line => JSON.parse(line.slice(6)));
+
+test('a parked SSE tool sends keepalives before returning one result', { timeout: 3000 }, async t => {
+  const f = await fixture(t, { heartbeatMs: 10 });
+  const response = await f.request('tools/call', { name: 'read' }, { Accept: 'application/json, text/event-stream' });
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  let body = '';
+  while (!body.includes('\n\n')) {
+    const chunk = await reader.read();
+    assert.equal(chunk.done, false);
+    body += chunk.value;
+  }
+  assert.match(body, /^: keepalive\n\n/);
+  assert.deepEqual(sseMessages(body), []);
+
+  assert.equal(f.calls.length, 1);
+  const call = f.calls[0];
+  f.bridge.markEmitted(call.id);
+  const content = [{ type: 'text', text: 'Tool completed.' }];
+  f.bridge.deliver([{ toolCallId: call.id, content }]);
+  for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) body += chunk.value;
+  assert.deepEqual(sseMessages(body), [{ jsonrpc: '2.0', id: 1, result: { content } }]);
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.bridge.pending.size, 0);
+});
 
 test('revised schemas notify on held SSE call before real result plus tagged context', { timeout: 3000 }, async t => {
   const f = await fixture(t);

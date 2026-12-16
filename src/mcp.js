@@ -19,11 +19,12 @@ const continuationText = context => `[dsh-trae-continuation/v1]\n${JSON.stringif
 
 /** An authenticated, loopback-only MCP server. It never executes a DSH tool itself. */
 export class ToolBridge {
-  constructor(tools, onCall, { maxFrameBytes = 8 * 1024 * 1024 } = {}) {
+  constructor(tools, onCall, { maxFrameBytes = 8 * 1024 * 1024, heartbeatMs = 15_000 } = {}) {
     this.tools = toolSnapshot(tools);
     this.notifications = new Set();
     this.onCall = onCall;
     this.maxFrameBytes = maxFrameBytes;
+    this.heartbeatMs = heartbeatMs;
     this.token = randomBytes(32).toString('base64url');
     this.pending = new Map();
     this.closed = false;
@@ -116,7 +117,15 @@ export class ToolBridge {
         }
         const id = `trae_${randomUUID()}`;
         this.pending.set(id, { send, notify, writable, name, tool: this.tools.find(item => item.name === name), emitted: false });
-        res.on('close', () => { if (!res.writableEnded && this.pending.has(id)) this.onDisconnect?.(id); });
+        // SSE comments keep idle transports alive while DSH is running the tool.
+        const heartbeat = streaming ? setInterval(() => {
+          if (writable() && !res.writableNeedDrain) res.write(': keepalive\n\n');
+        }, this.heartbeatMs) : undefined;
+        heartbeat?.unref();
+        res.on('close', () => {
+          clearInterval(heartbeat);
+          if (!res.writableEnded && this.pending.has(id)) this.onDisconnect?.(id);
+        });
         this.onCall({ type: 'tool', id, name, arguments: JSON.stringify(args) });
         return;
       }
