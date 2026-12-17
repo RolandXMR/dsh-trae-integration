@@ -7,7 +7,7 @@ import vm from 'node:vm';
 const root = resolve(import.meta.dirname, '..');
 const source = readFileSync(resolve(root, 'client.js'), 'utf8');
 // Pure formatting/locale tests only. This does not emulate React/DOM or verify rendering.
-const helpers = vm.runInNewContext(`${source.slice(source.indexOf('    function formatTokens('), source.indexOf('    function ModelList('))}\n({ formatTokens, loadGroup, modelReasoning })`);
+const helpers = vm.runInNewContext(`${source.slice(source.indexOf('    function formatTokens('), source.indexOf('    function ModelList('))}\n({ formatTokens, loadGroup, modelReasoning, formatQuota, formatSpent })`);
 const dictionaries = vm.runInNewContext(`${source.slice(source.indexOf('    const dictionaries = '), source.indexOf('    const css = '))}\ndictionaries`);
 
 test('TRAE uses the official monochrome symbol and neutral theme surfaces', () => {
@@ -24,7 +24,7 @@ test('TRAE uses the official monochrome symbol and neutral theme surfaces', () =
   assert.match(source, /box-sizing:border-box;max-width:800px;width:100%/u);
   assert.match(source, /message\.extra \? h\('span', \{ className: 'tp-msg-extra'/u);
   assert.match(source, /prefers-reduced-motion/u);
-  assert.match(source, /@container \(max-width:380px\)/u);
+  assert.match(source, /@container \(max-width:480px\)/u);
 });
 
 test('all visible TRAE naming and compact metadata labels are localized', () => {
@@ -33,7 +33,7 @@ test('all visible TRAE naming and compact metadata labels are localized', () => 
     assert.equal(dictionaries[lang].title, 'TRAE');
     const used = [...source.matchAll(/\bt\('([^']+)'\)/gu)].map(match => match[1]);
     for (const key of used) assert.ok(dictionaries[lang][key], `Missing ${lang} label: ${key}`);
-    for (const key of ['login', 'switchAccount', 'cancel', 'refresh', 'retry', 'connected', 'disconnected', 'pending', 'unavailable', 'models', 'context', 'load', 'output', 'maxContext', 'reasoning', 'defaultEffort']) {
+    for (const key of ['login', 'switchAccount', 'cancel', 'refresh', 'retry', 'connected', 'disconnected', 'pending', 'unavailable', 'models', 'context', 'load', 'output', 'maxContext', 'reasoning', 'defaultEffort', 'signOut', 'spent', 'spentTitle', 'resets']) {
       assert.ok(dictionaries[lang][key]);
     }
     assert.equal(dictionaries[lang].refresh, lang === 'en' ? 'Refresh' : '刷新');
@@ -72,7 +72,7 @@ test('frames use the host settings-card tokens; load is a coloured number, statu
   assert.match(source, /\.tp-status\[data-tone\]\{[^}]*border-color:color-mix\(in srgb,var\(--tp-tone\) 45%/u);
   // No limits disclosure, no icon-only refresh.
   assert.doesNotMatch(source, /tp-limits|limitsText|data-kind': 'icon'|data-kind="icon"/u);
-  assert.match(source, /grid-template-columns:minmax\(0,1fr\) 52px 62px 10px;gap:6px/u);
+  assert.match(source, /grid-template-columns:minmax\(0,1fr\) 48px 48px 76px 10px;gap:6px/u);
 });
 
 test('CLI reasoning display separates uninspected from no effort control', () => {
@@ -95,7 +95,37 @@ test('model list renders account rows, keeps missing output unknown and avoids e
   assert.match(source, /h\('span', \{ className: 'tp-sr' \}, `\$\{t\('load'\)\}: `\), group \?/u);
   assert.match(source, /models = configured && !pending \? \(status\.models \?\? \[\]\)/u);
   assert.doesNotMatch(source, /h\('(select|input)'|dangerouslySetInnerHTML/u);
-  assert.match(source, /t\(configured && !pending \? 'refresh' : 'retry'\)\)\)/u);
+  // Same buttons as the Cursor card; Retry only follows a failed request or a missing CLI.
+  assert.match(source, /configured && !pending \? h\('button', \{ type: 'button', className: 'tp-btn', disabled: busy \|\| !status\.cliAvailable, onClick: \(\) => act\('refresh'\) \}, t\('refresh'\)\) : null/u);
+  assert.match(source, /configured && !pending \? h\('button', \{ type: 'button', className: 'tp-btn', disabled: busy, onClick: \(\) => act\('signOut'\) \}, t\('signOut'\)\) : null/u);
+  assert.match(source, /\(!status && error\) \|\| status\?\.cliAvailable === false \? h\('button', \{ type: 'button', className: 'tp-btn', disabled: busy, onClick: \(\) => act\('status'\) \}, t\('retry'\)\) : null/u);
+  assert.doesNotMatch(source, /'refresh' : 'retry'/u);
   assert.match(source, /h\('span', \{ className: 'tp-sr' \}, ` \(\$\{t\(group\)\}\)`\)/u);
   assert.match(source, /rel: 'noopener noreferrer'/u);
+});
+
+test('daily quota formatting distinguishes zero remaining from no daily allowance', () => {
+  assert.equal(helpers.formatQuota({ remaining: 74.16666, limit: 80 }), '74.17 / 80');
+  assert.equal(helpers.formatQuota({ remaining: 0, limit: 80 }), '0 / 80');
+  for (const value of [undefined, {}, { remaining: -1, limit: 80 }, { remaining: 81, limit: 80 }, { remaining: 0, limit: 0 }]) {
+    assert.equal(helpers.formatQuota(value), '-');
+  }
+  for (const lang of ['en', 'zh']) for (const key of ['models', 'context', 'load', 'quota', 'account']) {
+    assert.equal(dictionaries[lang][key], key[0].toUpperCase() + key.slice(1));
+  }
+  assert.match(source, /formatQuota\(model.dailyQuota\)/u);
+  assert.match(source, /status.account \?\? t\('accountUnknown'\)/u);
+});
+
+test('account renders as a labelled block in the same style as the Cursor card', () => {
+  assert.match(source, /h\('dl', \{ className: 'tp-facts' \}, facts\.map\(fact => h\('div', \{ className: 'tp-fact', key: fact\.key, title: fact\.title \},\s*h\('dt', null, fact\.label\), h\('dd', null, fact\.value\)\)\)\)/u);
+  assert.match(source, /\{ key: 'spent', label: t\('spent'\), value: formatSpent\(quota\)/u);
+  assert.doesNotMatch(source, /tp-account|`\$\{t\('account'\)\}: /u);
+  assert.match(source, /\.tp-facts\{display:grid;grid-template-columns:repeat\(2,minmax\(0,1fr\)\);gap:8px;margin:16px 0 0\}/u);
+  assert.match(source, /\.tp-fact\{[^}]*border:1px solid var\(--tp-border\);border-radius:var\(--dsw-radius-md,12px\)/u);
+});
+test('spent block totals every reported daily quota pool', () => {
+  assert.equal(helpers.formatSpent({ remaining: 247.0235, limit: 356 }), '108.98 / 356 (31%)');
+  assert.equal(helpers.formatSpent({ remaining: 80, limit: 80 }), '0 / 80 (0%)');
+  assert.equal(helpers.formatSpent({ remaining: 0, limit: 58 }), '58 / 58 (100%)');
 });

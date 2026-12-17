@@ -33,6 +33,19 @@ test('MCP tool calls wait for actual logged DSH results', async t => {
   f.bridge.deliver([{ role: 'tool', toolCallId: call.id, content: [{ type: 'text', text: 'Host changed this result.' }], isError: true }]);
   const response = await (await pending).json(); assert.equal(response.result.content[0].text, 'Host changed this result.'); assert.equal(response.result.isError, true);
 });
+
+test('compacted rebuild validation releases no old call and still rejects malformed results', async t => {
+  const f = await fixture(t);
+  const pending = f.request('tools/call', { name: 'read', arguments: {} });
+  for (let i = 0; i < 50 && !f.calls.length; i++) await tick();
+  const call = f.calls[0]; f.bridge.markEmitted(call.id);
+  const result = { role: 'tool', toolCallId: call.id, content: [{ type: 'text', text: 'Logged result' }] };
+  f.bridge.deliver([result], { validateOnly: true });
+  assert.equal(f.bridge.pending.size, 1);
+  assert.throws(() => f.bridge.deliver([{ ...result, toolCallId: 'forged' }], { validateOnly: true }), { code: 'INVALID_REPLAY_STATE' });
+  f.bridge.deliver([result]);
+  assert.equal((await (await pending).json()).result.content[0].text, 'Logged result');
+});
 test('a disconnected SSE tool call signals loss and rejects result delivery', { timeout: 3000 }, async t => {
   const f = await fixture(t);
   const controller = new AbortController();

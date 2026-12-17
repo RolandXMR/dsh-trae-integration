@@ -42,6 +42,35 @@ function mcpServerConfig(mcp, parkedTimeoutMs) {
   return `{dsh={url=${JSON.stringify(mcp.url)}, bearer_token_env_var="${MCP_TOKEN_ENV}", tool_timeout_sec=${timeoutSeconds}}}`;
 }
 
+const PEER_ORIGINS = {
+  'input-end': 'stdout-end', 'input-close': 'stdout-close',
+  'output-close': 'stdin-close', 'output-finish': 'stdin-finish',
+  'input-error': 'transport-error', 'output-error': 'transport-error', 'write-error': 'transport-error',
+  'protocol-error': 'protocol-error',
+};
+const CLOSE_ORIGINS = new Set(['local-close', ...Object.values(PEER_ORIGINS), 'child-exit', 'child-error',
+  'credential-update', 'auth-flow-start', 'auth-flow-end', 'adapter-dispose']);
+const CLOSE_CODES = new Set(['TRANSPORT', 'STREAM_CLOSED', 'INVALID_RESPONSE', 'TIMEOUT', 'ABORTED',
+  'AUTH', 'AUTH_CHANGED', 'REGISTRATION_DISPOSED', 'INVALID_REQUEST', 'INVALID_CONFIG',
+  'MISSING_CREDENTIAL', 'DISCOVERY_FAILED', 'MODEL_UNSUPPORTED', 'UNSUPPORTED_OPTION',
+  'UNSUPPORTED_CONTENT', 'INVALID_REPLAY_STATE', 'CONTEXT_WINDOW_EXCEEDED', 'CONTENT_REFUSED', 'QUOTA', 'EMPTY_RESPONSE']);
+
+function exitDetails(error, code, signal) {
+  if (code === null || Number.isSafeInteger(code)) error.exitCode = code;
+  if (signal === null || (typeof signal === 'string' && /^SIG[A-Z0-9]{1,16}$/u.test(signal))) error.signalCode = signal;
+  return error;
+}
+
+function connectionFailure(error, origin) {
+  const code = CLOSE_CODES.has(error?.code) ? error.code : 'TRANSPORT';
+  const result = failure('TRAE connection closed.', code);
+  result.origin = CLOSE_ORIGINS.has(origin) ? origin : 'local-close';
+  if (Number.isSafeInteger(error?.rpcCode)) result.rpcCode = error.rpcCode;
+  if (typeof error?.rpcReason === 'string' && /^[a-z_]{1,64}$/u.test(error.rpcReason)) result.rpcReason = error.rpcReason;
+  if (typeof error?.contextOverflow === 'boolean') result.contextOverflow = error.contextOverflow;
+  return exitDetails(result, error?.exitCode, error?.signalCode);
+}
+
 /** The pinned `acp serve` command line. Every `-c` override must be a key this CLI accepts. */
 export function acpServeArgs(launch = {}, parkedTimeoutMs) {
   const variant = launch.variant === 'max'
@@ -58,18 +87,37 @@ export class AcpConnection {
     this.options = options;
     this.handlers = handlers;
     this.closed = false;
+    this.closeReason = undefined;
+    child.stderr.on('data', () => {}); // Never copy credential-bearing stderr to a UI/log.
+    child.on('error', () => this.close(failure('Unable to start the configured TRAE CLI executable.', 'TRANSPORT', { origin: 'child-error' })));
+    child.on('close', (code, signal) => {
+      // Stdio can close first. Keep eventual exit facts on the same one-shot notification.
+      if (this.closed) { exitDetails(this.closeReason, code, signal); return; }
+      this.close(exitDetails(failure('TRAE CLI process exited.', 'STREAM_CLOSED', { origin: 'child-exit' }), code, signal));
+    });
+    let earlyClose;
+    const peerClosed = error => {
+      const origin = PEER_ORIGINS[error.origin] ?? error.origin;
+      const code = ['stdout-end', 'stdout-close', 'stdin-close', 'stdin-finish'].includes(origin) ? 'STREAM_CLOSED' : error.code;
+      const reason = connectionFailure({ ...error, code }, origin);
+      // JsonRpcPeer can synchronously close in its constructor, before this.peer is assigned.
+      if (!this.peer) earlyClose = reason;
+      else this.close(reason);
+    };
     this.peer = new JsonRpcPeer({
       input: child.stdout, output: child.stdin,
       maxFrameBytes: options.maxFrameBytes, timeoutMs: options.requestTimeoutMs,
+      onClose: peerClosed,
       onNotification: (method, params) => handlers.notification?.(method, params),
       onRequest: async (method, params) => {
         if (method === 'session/request_permission') return permissionOutcome(params, handlers);
         throw failure('TRAE requested an unsupported client operation.', 'UNSUPPORTED_OPTION');
       },
     });
-    child.stderr.on('data', () => {}); // Never copy credential-bearing stderr to a UI/log.
-    child.on('error', () => this.close(failure('Unable to start the configured TRAE CLI executable.', 'TRANSPORT')));
-    child.on('close', () => this.close(failure('TRAE CLI process exited.', 'STREAM_CLOSED')));
+    if (earlyClose) this.close(earlyClose);
+    else if (Number.isSafeInteger(child.exitCode) || typeof child.signalCode === 'string') {
+      this.close(exitDetails(failure('TRAE CLI process exited.', 'STREAM_CLOSED', { origin: 'child-exit' }), child.exitCode, child.signalCode));
+    }
   }
   /** `launch.variant === 'max'` starts the CLI on the native MAX backend variant for `launch.model` (must offer MAX). */
   static async open(file, options, handlers, signal, launch = {}) {
@@ -100,9 +148,12 @@ export class AcpConnection {
   close(error = failure('TRAE connection closed.', 'STREAM_CLOSED')) {
     if (this.closed) return;
     this.closed = true;
-    this.peer.close(error);
+    this.closeReason = connectionFailure(error, error?.origin);
+    if (!Object.hasOwn(this.closeReason, 'exitCode')) exitDetails(this.closeReason, this.child.exitCode, undefined);
+    if (!Object.hasOwn(this.closeReason, 'signalCode')) exitDetails(this.closeReason, undefined, this.child.signalCode);
+    this.peer?.close(this.closeReason);
     stopChild(this.child);
-    this.handlers.closed?.(error);
+    try { Promise.resolve(this.handlers.closed?.(this.closeReason)).catch(() => {}); } catch { /* Owner failure is isolated. */ }
   }
 }
 

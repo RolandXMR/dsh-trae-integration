@@ -74,10 +74,33 @@ export async function browserLogin(options, session, dependencies = {}) {
   return roster.models;
 }
 
+/** Present but no longer authorizing: the grant left behind by sign-out and account switching. */
+export const REAUTH_RECORD = Object.freeze({ kind: 'grant', payload: Object.freeze({ version: 1, mode: 'reauth-required' }) });
+
+/** Remove the official CLI's saved login in the dedicated home only. Its output is never published. */
+export async function cliLogout(file, options, dependencies = {}) {
+  const child = (dependencies.launchCli ?? launchCli)(file, options, ['logout']);
+  child.stdout.on('data', () => {});
+  child.stderr.on('data', () => {});
+  try {
+    await new Promise((resolve, reject) => {
+      let settled = false; let timer;
+      const finish = error => {
+        if (settled) return; settled = true;
+        clearTimeout(timer);
+        error ? reject(error) : resolve();
+      };
+      timer = setTimeout(() => finish(failure('TRAE CLI logout timed out.', 'TIMEOUT')), Math.min(options.requestTimeoutMs, 15_000));
+      child.once('error', () => finish(failure('Unable to start TRAE CLI logout.', 'TRANSPORT')));
+      child.once('close', code => finish(code === 0 ? undefined : failure('TRAE CLI logout did not complete.', 'AUTH')));
+    });
+  } finally { stopChild(child); }
+}
+
 /** Shared UI/manual-login entry: retire the old grant before the CLI can replace its account. */
 export async function reauthorizeBrowser(options, session, credentials, key, dependencies = {}) {
   session.signal.throwIfAborted();
-  await credentials.modifyRecord(key, async () => ({ kind: 'grant', payload: { version: 1, mode: 'reauth-required' } }));
+  await credentials.modifyRecord(key, async () => REAUTH_RECORD);
   session.signal.throwIfAborted();
   return browserLogin(options, session, dependencies);
 }

@@ -19,7 +19,7 @@ function fixture({ noGrant = false, modelEmpty = false, promptReject } = {}) {
     async listen() { return { url: 'http://127.0.0.1:1/mcp', token: 'fixture-token' }; }
     call(name = 'read', args = {}) { const event = { type: 'tool', id: `call-${this.pending.size}`, name, arguments: JSON.stringify(args) }; this.pending.set(event.id, event); this.onCall(event); }
     markEmitted(id) { this.pending.get(id).emitted = true; }
-    deliver(results, update) { const expected = [...this.pending.values()].filter(item => item.emitted); if (JSON.stringify(results.map(item => item.toolCallId)) !== JSON.stringify(expected.map(item => item.id))) throw Object.assign(new Error('Result mismatch'), { code: 'INVALID_REPLAY_STATE' }); this.results = structuredClone(results); this.update = structuredClone(update); this.tools = structuredClone(update?.tools ?? this.tools); for (const result of results) this.pending.delete(result.toolCallId); }
+    deliver(results, update) { const expected = [...this.pending.values()].filter(item => item.emitted); if (JSON.stringify(results.map(item => item.toolCallId)) !== JSON.stringify(expected.map(item => item.id))) throw Object.assign(new Error('Result mismatch'), { code: 'INVALID_REPLAY_STATE' }); if (update?.validateOnly) return; this.results = structuredClone(results); this.update = structuredClone(update); this.tools = structuredClone(update?.tools ?? this.tools); for (const result of results) this.pending.delete(result.toolCallId); }
     close() { this.closed = true; }
   }
   const Adapter = createAdapterClass(class {});
@@ -81,7 +81,8 @@ test('text/reasoning stream closes blocks and emits exactly one terminal finish'
   const chunks = [(await first).value, ...await collect(stream)];
   assert.deepEqual(chunks.filter(item => item.type === 'block-end').map(item => item.block), [{ type: 'reasoning', text: 'Think' }, { type: 'text', text: 'Hello' }]);
   assert.equal(chunks.at(-1).reason.kind, 'stop'); assert.equal(chunks.filter(item => item.type === 'finish').length, 1);
-  assert.equal(f.adapter.runs.size, 0); assert.equal(connection.closed, true);
+  assert.equal(f.adapter.runs.size, 0); assert.equal(connection.closed, false);
+  assert.equal(f.adapter.sessions.size, 1); f.adapter.dispose();
 });
 test('MCP tool handoff survives a 600-second DSH wait and resumes the same prompt', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
@@ -104,7 +105,7 @@ test('MCP tool handoff survives a 600-second DSH wait and resumes the same promp
   const done = [(await resumed).value, ...await collect(next)]; assert.equal(done.at(-1).reason.kind, 'stop');
 });
 test('history/model/purpose/source/result mismatch closes parked run without replay', async () => {
-  for (const mutation of ['history', 'model', 'purpose', 'source', 'result', 'user-task', 'nonce']) {
+  for (const mutation of ['history', 'model', 'purpose', 'source', 'result', 'role', 'nonce']) {
     const f = fixture(); const request = callOptions({ tools: [{ name: 'read', description: 'read', parameters: {} }] });
     const { stream, first, connection } = await started(f, request); f.bridge.call();
     const chunks = [(await first).value, ...await collect(stream)]; const blocks = chunks.filter(item => item.type === 'block-end').map(item => item.block);
@@ -114,10 +115,75 @@ test('history/model/purpose/source/result mismatch closes parked run without rep
     if (mutation === 'purpose') resume.purpose = 'different';
     if (mutation === 'source') logged.source = { kind: 'relay' };
     if (mutation === 'result') resume.messages.at(-1).toolCallId = 'forged';
-    if (mutation === 'user-task') resume.messages.push({ ...user('new task'), source: { kind: 'user' } });
+    if (mutation === 'role') resume.messages.push(assistant([{ type: 'text', text: 'forged' }]));
     if (mutation === 'nonce') logged.source.replayState = { response: { runNonce: 'forged' } };
     const failed = await collect(f.adapter.stream(resume)); assert.equal(failed.at(-1).reason.failure.code, 'INVALID_REPLAY_STATE');
+    if (mutation === 'role') assert.match(failed.at(-1).reason.failure.message, /role assistant, source model\)\. Cancel it/u);
     assert.equal(connection.closed, true); assert.equal(f.connections.length, 1); assert.equal(f.bridge.results, undefined);
+  }
+});
+test('a message DSH splices into the open turn steers the same pending native prompt', async () => {
+  const producers = [{ kind: 'user', rpcId: 'rpc-1' }, { kind: 'agent-message', form: 'relay', senderSessionId: 'review-session' }];
+  for (const source of producers) for (const steerFirst of [false, true]) {
+    const f = fixture(); const request = callOptions({ tools: [{ name: 'read', description: 'Read', parameters: {} }] });
+    const { stream, first, connection } = await started(f, request); f.bridge.call();
+    const chunks = [(await first).value, ...await collect(stream)];
+    const logged = assistant(chunks.filter(item => item.type === 'block-end').map(item => item.block));
+    logged.source.replayState = chunks.at(-1).replayState;
+    const result = { role: 'tool', toolCallId: 'call-0', content: [{ type: 'text', text: 'Actual result.' }] };
+    const steer = { id: 'steer-1', ...user('Also check the model load while you are there.'), source };
+    const appended = steerFirst ? [steer, result] : [result, steer];
+    const resume = f.adapter.stream({ ...request, messages: [...request.messages, logged, ...appended] });
+    const resumed = resume.next(); await tick();
+    assert.deepEqual(f.bridge.results, [result]);
+    assert.deepEqual(f.bridge.update.context.context, [{ position: steerFirst ? 0 : 1, message: steer }]);
+    assert.equal(f.connections.length, 1); assert.equal(connection.closed, false);
+    connection.emit('Steered answer.'); connection.finish({ stopReason: 'end_turn' });
+    assert.equal([(await resumed).value, ...await collect(resume)].at(-1).reason.kind, 'stop');
+    f.adapter.dispose();
+  }
+});
+test('workspace instructions a file tool uncovers reach the same pending native prompt', async () => {
+  const f = fixture(); const request = callOptions({ tools: [{ name: 'read', description: 'Read', parameters: {} }] });
+  const { stream, first, connection } = await started(f, request); f.bridge.call('read', { file_path: '/work/Atuner/AGENTS.md' });
+  const chunks = [(await first).value, ...await collect(stream)];
+  const logged = assistant(chunks.filter(item => item.type === 'block-end').map(item => item.block));
+  logged.source.replayState = chunks.at(-1).replayState;
+  const result = { role: 'tool', toolCallId: 'call-0', content: [{ type: 'text', text: 'Atuner/AGENTS.md' }] };
+  const instructions = { id: 'instructions-1', ...user('<system-reminder>\nAdditional instructions from: Atuner/AGENTS.md\n\nThese instructions apply to work under `Atuner`.\n\n# AGENTS.md\n\nPreserve exact trajectory tokens.'),
+    source: { kind: 'agent-instructions', form: 'instructions', changes: [{ action: 'add', scope: 'Atuner', path: 'Atuner/AGENTS.md' }] } };
+  const resume = f.adapter.stream({ ...request, messages: [...request.messages, logged, result, instructions] });
+  const resumed = resume.next(); await tick();
+  assert.deepEqual(f.bridge.results, [result]);
+  assert.deepEqual(f.bridge.update.context.context, [{ position: 1, message: instructions }]);
+  assert.match(f.bridge.update.context.instruction, /agent-instructions/u);
+  assert.equal(f.connections.length, 1); assert.equal(connection.closed, false);
+  connection.emit('Guided answer.'); connection.finish({ stopReason: 'end_turn' });
+  assert.equal([(await resumed).value, ...await collect(resume)].at(-1).reason.kind, 'stop');
+  f.adapter.dispose();
+});
+test('any user-role message DSH appends to the open turn is tagged context, even from an unknown producer', async () => {
+  const producers = [
+    { kind: 'tool-jobs', form: 'snapshot', sections: [{ name: 'tool-jobs', text: 'Job finished.' }] },
+    { kind: 'user-question-reply', callId: 'call-9', outcome: 'answered' },
+    { kind: 'unrecognized-producer' },
+  ];
+  for (const source of producers) {
+    const f = fixture(); const request = callOptions({ tools: [{ name: 'read', description: 'Read', parameters: {} }] });
+    const { stream, first, connection } = await started(f, request); f.bridge.call();
+    const chunks = [(await first).value, ...await collect(stream)];
+    const logged = assistant(chunks.filter(item => item.type === 'block-end').map(item => item.block));
+    logged.source.replayState = chunks.at(-1).replayState;
+    const result = { role: 'tool', toolCallId: 'call-0', content: [{ type: 'text', text: 'Actual result.' }] };
+    const appended = { id: 'appended-1', ...user('Attached context.'), source };
+    const resume = f.adapter.stream({ ...request, messages: [...request.messages, logged, result, appended] });
+    const resumed = resume.next(); await tick();
+    assert.deepEqual(f.bridge.results, [result], source.kind);
+    assert.deepEqual(f.bridge.update.context.context, [{ position: 1, message: appended }], source.kind);
+    assert.equal(f.connections.length, 1, source.kind); assert.equal(connection.closed, false, source.kind);
+    connection.emit('Done.'); connection.finish({ stopReason: 'end_turn' });
+    assert.equal([(await resumed).value, ...await collect(resume)].at(-1).reason.kind, 'stop', source.kind);
+    f.adapter.dispose();
   }
 });
 test('concurrent rejected calls do not remove active request lock', async () => {
@@ -430,7 +496,7 @@ test('exact-route context window and per-model reasoning efforts are advertised;
   assert.deepEqual(f.adapter.modelDetails[0].reasoningEfforts, ['low', 'medium', 'high']);
   assert.deepEqual(resolved.reasoning, { efforts: [{ id: 'low', name: 'Low' }, { id: 'medium', name: 'Medium' }, { id: 'high', name: 'High' }], defaultEffort: 'medium' });
   assert.doesNotMatch(JSON.stringify(models), /context|supportsMaxMode|loadPercent|SECRET/u);
-  assert.deepEqual(resolved.context, { contextWindow: TRAE_BRIDGE_CONTEXT_TOKENS }); assert.doesNotMatch(JSON.stringify(resolved), /maxContext|supportsMaxMode|loadPercent|SECRET/u);
+  assert.deepEqual(resolved.context, { contextWindow: 200_000 }); assert.doesNotMatch(JSON.stringify(resolved), /maxContext|supportsMaxMode|loadPercent|SECRET/u);
   assert.equal(f.connections.length, 2); assert.ok(f.connections.every(connection => connection.promptParams === undefined));
 });
 test('uninspected or effort-less models advertise no reasoning', async () => {
@@ -526,19 +592,17 @@ test('MAX-capable models get an additional @max catalog entry with the MAX conte
   const [base, max] = f.adapter.modelDetails;
   assert.equal(base.contextWindow, 200_000); assert.equal(max.contextWindow, 1_000_000); assert.equal(max.supportsMaxMode, undefined); assert.equal(max.maxContextWindow, undefined);
   assert.equal((await f.adapter.resolveModel(PROVIDER, 'assigned@max')).id, 'assigned@max');
-  assert.deepEqual((await f.adapter.resolveModel(PROVIDER, 'assigned')).context, { contextWindow: TRAE_BRIDGE_CONTEXT_TOKENS });
-  // The 1M MAX token window is clamped to the character-cap-derived bridge budget so DSH compacts in time.
-  assert.equal(TRAE_BRIDGE_CONTEXT_TOKENS, 174_762);
-  assert.deepEqual((await f.adapter.resolveModel(PROVIDER, 'assigned@max')).context, { contextWindow: TRAE_BRIDGE_CONTEXT_TOKENS });
+  assert.deepEqual((await f.adapter.resolveModel(PROVIDER, 'assigned')).context, { contextWindow: 200_000 });
+  assert.deepEqual((await f.adapter.resolveModel(PROVIDER, 'assigned@max')).context, { contextWindow: 1_000_000 });
   // The raw CLI window is still retained for the settings roster.
   assert.equal(max.contextWindow, 1_000_000);
   assert.doesNotMatch(JSON.stringify(models), /context|supportsMaxMode|loadPercent/u);
   assert.ok(f.connections.every(connection => connection.promptParams === undefined));
 });
-test('resolved context is clamped to the character-cap bridge budget; smaller token windows pass through', async () => {
+test('resolved context uses the exact CLI token window, with a conservative missing-metadata fallback', async () => {
   const f = fixture();
   await f.adapter.listModels(PROVIDER);
-  const cases = [[1_000_000, TRAE_BRIDGE_CONTEXT_TOKENS], [800_000, TRAE_BRIDGE_CONTEXT_TOKENS], [TRAE_BRIDGE_CONTEXT_TOKENS + 1, TRAE_BRIDGE_CONTEXT_TOKENS], [116_000, 116_000], [undefined, TRAE_BRIDGE_CONTEXT_TOKENS]];
+  const cases = [[1_000_000, 1_000_000], [800_000, 800_000], [TRAE_BRIDGE_CONTEXT_TOKENS + 1, TRAE_BRIDGE_CONTEXT_TOKENS + 1], [116_000, 116_000], [undefined, TRAE_BRIDGE_CONTEXT_TOKENS]];
   for (const [raw, expected] of cases) {
     f.adapter.modelDetails = [{ id: 'assigned', name: 'Assigned', reasoningInspection: 'uninspected', contextWindow: raw }];
     assert.deepEqual((await f.adapter.resolveModel(PROVIDER, 'assigned')).context, { contextWindow: expected }, `raw ${raw}`);
@@ -585,16 +649,29 @@ test('DSH MCP approval does not fail a turn and the actual tool result resumes t
   assert.equal([(await resumed).value, ...await collect(resume)].at(-1).reason.kind, 'stop');
 });
 
-test('native and unknown MCP permission requests still fail closed without executing a DSH tool', async () => {
+test('one denied native or unknown MCP request can recover without executing a DSH tool', async () => {
   for (const rawInput of [{ command: 'shell' }, { serverName: 'other', _meta: { codex_approval_kind: 'mcp_tool_call', tool_name: 'read' } },
     { serverName: 'dsh', _meta: { codex_approval_kind: 'mcp_tool_call', tool_name: 'unknown' } }]) {
     const f = fixture(); const { stream, first, connection } = await started(f, callOptions({ tools: [{ name: 'read', description: 'Read', parameters: {} }] }));
     const outcome = permissionOutcome({ sessionId: 'native-1', options: [{ kind: 'reject_once', optionId: 'reject' }], toolCall: { rawInput } }, connection.handlers);
     assert.deepEqual(outcome, { outcome: { outcome: 'selected', optionId: 'reject' } });
+    connection.emit('Recovered through the permitted bridge.'); connection.finish({ stopReason: 'end_turn' });
     const chunks = [(await first).value, ...await collect(stream)];
-    assert.equal(chunks.at(-1).reason.failure.code, 'UNSUPPORTED_OPTION');
-    assert.equal(connection.closed, true); assert.equal(f.bridge.pending.size, 0); assert.equal(f.connections.length, 1);
+    assert.equal(chunks.at(-1).reason.kind, 'stop');
+    assert.equal(f.bridge.pending.size, 0); assert.equal(f.connections.length, 1); f.adapter.dispose();
   }
+});
+
+test('repeated bridge-external permission requests terminate without approving or executing them', async () => {
+  const f = fixture(); const { stream, first, connection } = await started(f, callOptions({ tools: [{ name: 'read', description: 'Read', parameters: {} }] }));
+  const request = { sessionId: 'native-1', options: [{ kind: 'reject_once', optionId: 'reject' }], toolCall: { rawInput: { command: 'shell' } } };
+  for (let index = 0; index < 3; index++) {
+    assert.deepEqual(permissionOutcome(request, connection.handlers), { outcome: { outcome: 'selected', optionId: 'reject' } });
+  }
+  const chunks = [(await first).value, ...await collect(stream)];
+  assert.equal(chunks.at(-1).reason.failure.code, 'UNSUPPORTED_OPTION');
+  assert.match(chunks.at(-1).reason.failure.message, /repeatedly requested permission outside/u);
+  assert.equal(connection.closed, true); assert.equal(f.bridge.pending.size, 0); assert.equal(f.connections.length, 1);
 });
 
 test('concurrent discovery shares one CLI session and a new epoch starts a fresh one', async () => {
@@ -663,6 +740,33 @@ test('ordinary one-step ACP usage is forwarded when both counters are available'
   assert.deepEqual(chunks.at(-2), { type: 'usage', usage: { inputTokens: 30, outputTokens: 4 } });
 });
 
+test('TRAE Timeline reports are isolated tool-free capped native calls', async () => {
+  for (const used of [10, 101, undefined]) {
+    const f = fixture();
+    const main = await started(f, callOptions({ tools: readTool }));
+    f.bridge.call(); await main.first; await collect(main.stream);
+    const report = callOptions({ purpose: 'timeline-report', maxTokens: 100, tools: readTool });
+    const { stream, first, connection } = await started(f, report);
+    assert.equal(connection.launch.mcp, undefined);
+    assert.match(JSON.parse(connection.promptParams.prompt[0].text).instruction, /under 100 tokens/);
+    connection.emit('Report'); connection.finish({ stopReason: 'end_turn', usage: { inputTokens: 30, outputTokens: used } });
+    const chunks = [(await first).value, ...await collect(stream)];
+    assert.equal(chunks.at(-1).reason.kind, used === 10 ? 'stop' : 'error');
+    assert.equal(main.connection.closed, false);
+    assert.equal(connection.closed, true);
+    f.adapter.dispose();
+  }
+});
+
+test('TRAE rejects invalid Timeline caps before starting any native session', async () => {
+  const f = fixture();
+  for (const maxTokens of [0, -1, 1.5, NaN]) {
+    const chunks = await collect(f.adapter.stream(callOptions({ purpose: 'timeline-report', maxTokens })));
+    assert.equal(chunks.at(-1).reason.failure.code, 'UNSUPPORTED_OPTION');
+  }
+  assert.equal(f.connections.length, 0);
+});
+
 test('a native compaction over the requested cap, or without reported output tokens, fails without truncation', async () => {
   for (const [usage, pattern] of [[{ outputTokens: 101 }, /101 output tokens, over the requested cap of 100/], [undefined, /could not be verified/]]) {
     const f = fixture(); const { stream, first, connection } = await started(f, summarize([user('hello')]));
@@ -699,7 +803,7 @@ async function parkedWithHistory(f, messages) {
   return { request, connection: step.connection, logged: assistant(chunks.filter(item => item.type === 'block-end').map(item => item.block)) };
 }
 
-test('a parked run resumes after DSH compacts history mid-turn and keeps the compacted view', async () => {
+test('mid-turn compaction rebuilds the native session from the validated compacted history', async () => {
   const f = fixture(); const history = [systemPrompt, user('old 1'), user('old 2'), user('recent')];
   const { request, connection, logged } = await parkedWithHistory(f, history);
   const result = { role: 'tool', toolCallId: 'call-0', content: [{ type: 'text', text: 'r1' }] };
@@ -711,17 +815,21 @@ test('a parked run resumes after DSH compacts history mid-turn and keeps the com
   };
   const compacted = [rebuiltSystem, compactCheckpoint('c1'), user('recent'), logged, result];
   const next = f.adapter.stream({ ...request, messages: compacted }); const resumed = next.next(); await tick();
-  assert.deepEqual(f.bridge.results, [result]);
-  assert.deepEqual(f.bridge.update.context.systemMessage, rebuiltSystem);
-  assert.equal(connection.closed, false);
+  assert.equal(f.bridge.results, undefined, 'old tool responses are not released to the retired session');
+  assert.equal(connection.closed, true);
+  const fresh = f.connections.at(-1);
+  assert.notEqual(fresh, connection);
+  assert.deepEqual(JSON.parse(fresh.promptParams.prompt[0].text).messages, JSON.parse(transcript({ messages: compacted })).messages);
   assert.equal(f.adapter.runs.get('session-1').prefix.length, compacted.length);
   f.bridge.call(); const chunks = [(await resumed).value, ...await collect(next)]; assert.equal(chunks.at(-1).reason.kind, 'tool-calls');
   // The following step compares against the compacted view directly; a second compaction may shadow everything before the call.
   const again = assistant(chunks.filter(item => item.type === 'block-end').map(item => item.block));
   const result2 = { role: 'tool', toolCallId: 'call-0', content: [{ type: 'text', text: 'r2' }] };
   const last = f.adapter.stream({ ...request, messages: [systemPrompt, compactCheckpoint('c2'), again, result2] }); const done = last.next(); await tick();
-  assert.deepEqual(f.bridge.results, [result2]); assert.equal(f.connections.length, 1);
-  connection.emit('Done.'); connection.finish({ stopReason: 'end_turn' });
+  assert.equal(f.bridge.results, undefined); assert.equal(f.connections.length, 3);
+  assert.equal(fresh.closed, true);
+  const final = f.connections.at(-1);
+  final.emit('Done.'); final.finish({ stopReason: 'end_turn' });
   assert.equal([(await done).value, ...await collect(last)].at(-1).reason.kind, 'stop');
 });
 
@@ -742,12 +850,23 @@ test('a compaction that changes the retained tail or is not at the head still cl
   }
 });
 
-test('a conversation over the TRAE CLI input limit fails as a context overflow before any CLI is started', async () => {
+test('a conversation over the single-prompt cap loads verbatim in bounded parts of one native session', async () => {
   const f = fixture();
   const big = callOptions({ messages: [user('x'.repeat(TRAE_MAX_INPUT_CHARS))] });
-  const failed = (await collect(f.adapter.stream(big))).at(-1).reason.failure;
-  assert.equal(failed.code, 'CONTEXT_WINDOW_EXCEEDED'); assert.match(failed.message, /over the TRAE CLI input limit of 1048576/u);
-  assert.equal(f.connections.length, 0); assert.equal(f.adapter.runs.size, 0);
+  const done = collect(f.adapter.stream(big)); await tick();
+  const connection = f.connections[0]; const first = connection.promptParams.prompt[0].text;
+  assert.ok(first.length <= TRAE_MAX_INPUT_CHARS); assert.match(first, /reply only ACK/u);
+  connection.emit('ACK'); connection.finish({ stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 1 } }); await tick();
+  const last = connection.promptParams.prompt[0].text;
+  assert.ok(last.length <= TRAE_MAX_INPUT_CHARS); assert.match(last, /This is the final part/u);
+  const payload = part => part.split('BEGIN DSH PAYLOAD\n')[1].split('\nEND DSH PAYLOAD')[0];
+  assert.equal(payload(first) + payload(last), transcript(big));
+  connection.emit('Loaded'); connection.finish({ stopReason: 'end_turn', usage: { inputTokens: 200, outputTokens: 4 } });
+  const chunks = await done;
+  assert.equal(chunks.at(-1).reason.kind, 'stop');
+  assert.deepEqual(chunks.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text), ['Loaded']);
+  assert.equal(chunks.some(chunk => chunk.type === 'usage'), false, 'the final transfer prompt is not the whole DSH request');
+  assert.equal(f.connections.length, 1); f.adapter.dispose();
 });
 
 test('a CLI input_too_large rejection is a context overflow; other JSON-RPC rejections name their code', async () => {
@@ -782,4 +901,144 @@ test('compaction transcript drops bridge provenance but keeps tool pairing; norm
   assert.equal(compact.messages[1].toolCallId, 'call-1'); assert.equal('source' in compact.messages[1], false);
   const normal = JSON.parse(transcript({ messages: withProvenance }));
   assert.deepEqual(normal.messages[0].source, { kind: 'user' }); assert.equal(normal.messages[0].id, 'm1');
+});
+
+async function completed(f, request, text = 'answer') {
+  const step = await started(f, request);
+  step.connection.emit(text); step.connection.finish({ stopReason: 'end_turn' });
+  const chunks = [(await step.first).value, ...await collect(step.stream)];
+  assert.equal(chunks.at(-1).reason.kind, 'stop');
+  return { connection: step.connection, logged: assistant(chunks.filter(chunk => chunk.type === 'block-end').map(chunk => chunk.block)) };
+}
+
+test('three explicit user turns reuse one native session and send only new messages', async () => {
+  const f = fixture(); let request = callOptions();
+  for (let index = 0; index < 3; index++) {
+    const { connection, logged } = await completed(f, request);
+    const payload = JSON.parse(connection.promptParams.prompt[0].text);
+    assert.equal(payload.protocol, index ? 'dsh-trae-delta/v1' : 'dsh-trae-transcript/v1');
+    assert.deepEqual(payload.messages, index ? [user(`task ${index}`)] : request.messages);
+    request = { ...request, messages: [...request.messages, logged, user(`task ${index + 1}`)] };
+  }
+  assert.equal(f.connections.length, 1); f.adapter.dispose();
+  assert.equal(f.connections[0].closed, true); assert.equal(f.adapter.sessions.size, 0);
+});
+
+test('a session-handoff agent message is an explicit next task, not runtime context', async () => {
+  const f = fixture(); const request = callOptions(); const first = await completed(f, request);
+  const handoff = { ...user('[Message from session "Review Plugin"] Continue the requested implementation.'),
+    source: { kind: 'agent-message', form: 'relay', senderSessionId: 'review-session' } };
+  const next = await completed(f, { ...request, messages: [...request.messages, first.logged,
+    { ...user('Current runtime facts.'), source: { kind: 'runtime-context', form: 'snapshot' } }, handoff] });
+  const payload = JSON.parse(next.connection.promptParams.prompt[0].text);
+  assert.equal(payload.protocol, 'dsh-trae-delta/v1');
+  assert.deepEqual(payload.messages.map(message => message.source?.kind), ['runtime-context', 'agent-message']);
+  assert.equal(f.connections.length, 1); f.adapter.dispose();
+});
+
+test('producer context and rewind markers alone cannot replay a completed response', async () => {
+  for (const kind of ['compact-checkpoint', 'dsh-rewind', 'model-selection', 'ptc-mode', 'runtime-context',
+    'session-reference', 'skill-catalog', 'time-context']) {
+    const f = fixture(); const request = callOptions(); const first = await completed(f, request);
+    const context = { ...user(`context ${kind}`), source: { kind } };
+    const chunks = await collect(f.adapter.stream({ ...request, messages: [...request.messages, first.logged, context] }));
+    assert.equal(chunks.at(-1).reason.failure.code, 'INVALID_REPLAY_STATE', kind);
+    assert.equal(f.connections.length, 1, kind); f.adapter.dispose();
+  }
+});
+
+test('cumulative DSH history can exceed the character cap while the next native prompt stays small', async () => {
+  const f = fixture(); const first = callOptions({ messages: [user('a'.repeat(600_000))] });
+  const a = await completed(f, first);
+  const second = { ...first, messages: [...first.messages, a.logged, user('b'.repeat(600_000))] };
+  assert.ok(transcript(second).length > TRAE_MAX_INPUT_CHARS);
+  const b = await completed(f, second);
+  assert.ok(b.connection.promptParams.prompt[0].text.length < TRAE_MAX_INPUT_CHARS);
+  assert.equal(JSON.parse(b.connection.promptParams.prompt[0].text).messages.length, 1);
+  assert.equal(f.connections.length, 1); f.adapter.dispose();
+});
+
+test('a completed session starts a new prompt, parks a tool and resumes its real result', async () => {
+  const f = fixture(); const first = callOptions({ tools: readTool }); const a = await completed(f, first);
+  const request = { ...first, messages: [...first.messages, a.logged, user('read now')] };
+  const step = await started(f, request); f.bridge.call();
+  const chunks = [(await step.first).value, ...await collect(step.stream)];
+  const logged = assistant(chunks.filter(chunk => chunk.type === 'block-end').map(chunk => chunk.block));
+  const result = { role: 'tool', toolCallId: 'call-0', content: [{ type: 'text', text: 'actual result' }] };
+  const next = await started(f, { ...request, messages: [...request.messages, logged, result] });
+  assert.deepEqual(f.bridge.results, [result]);
+  next.connection.emit('done'); next.connection.finish({ stopReason: 'end_turn' });
+  assert.equal([(await next.first).value, ...await collect(next.stream)].at(-1).reason.kind, 'stop');
+  assert.equal(f.connections.length, 1); f.adapter.dispose();
+});
+
+test('changed system instructions reach the next prompt without resending unchanged history', async () => {
+  const f = fixture(); const first = callOptions({ messages: [systemPrompt, user('hello')], system: 'old' });
+  const a = await completed(f, first);
+  const revised = { ...systemPrompt, content: [{ type: 'text', text: 'new system' }] };
+  const b = await completed(f, { ...first, system: 'new', messages: [revised, first.messages[1], a.logged, user('next')] });
+  const payload = JSON.parse(b.connection.promptParams.prompt[0].text);
+  assert.deepEqual(payload.systemMessage, revised); assert.equal(payload.system, 'new');
+  assert.deepEqual(payload.messages, [user('next')]); assert.equal(f.connections.length, 1); f.adapter.dispose();
+});
+
+test('compaction, history edits, model/effort and tool changes rebuild a completed session', async () => {
+  for (const change of ['compaction', 'history', 'model', 'effort', 'tools']) {
+    const f = fixture(); const request = callOptions(); const a = await completed(f, request);
+    let next = { ...request, messages: [...request.messages, a.logged, user('next')] };
+    if (change === 'compaction') next.messages = [compactCheckpoint('new'), a.logged, user('next')];
+    if (change === 'history') next.messages[0] = user('edited');
+    if (change === 'model') { next.model = 'assigned@max'; withMaxModel(f); }
+    if (change === 'effort') { withEffortControl(f); await f.adapter.listModels(PROVIDER); next.reasoningEffort = 'high'; }
+    if (change === 'tools') next.tools = readTool;
+    const b = await completed(f, next);
+    assert.notEqual(a.connection, b.connection, change); assert.equal(a.connection.closed, true, change);
+    assert.equal(JSON.parse(b.connection.promptParams.prompt[0].text).protocol, 'dsh-trae-transcript/v1');
+    f.adapter.dispose();
+  }
+});
+
+test('completed-response duplication is refused without a second paid prompt', async () => {
+  const f = fixture(); const request = callOptions(); const a = await completed(f, request);
+  const chunks = await collect(f.adapter.stream({ ...request, messages: [...request.messages, a.logged] }));
+  assert.equal(chunks.at(-1).reason.failure.code, 'INVALID_REPLAY_STATE');
+  assert.equal(a.connection.closed, true); assert.equal(f.connections.length, 1); f.adapter.dispose();
+});
+
+test('idle sessions expire and account invalidation clears every completed session', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = fixture(); const a = await completed(f, callOptions());
+  t.mock.timers.tick(options.parkedTimeoutMs);
+  assert.equal(a.connection.closed, true); assert.equal(f.adapter.sessions.size, 0);
+  await completed(f, callOptions()); f.adapter.invalidate();
+  assert.equal(f.adapter.sessions.size, 0); assert.ok(f.connections.every(connection => connection.closed));
+});
+
+test('completed sessions are bounded and oldest eviction does not cancel an active session', async () => {
+  const f = fixture();
+  for (let index = 0; index <= options.maxParkedRuns; index++) await completed(f, callOptions({ sessionId: `idle-${index}` }));
+  assert.equal(f.adapter.sessions.size, options.maxParkedRuns); assert.equal(f.connections[0].closed, true);
+  assert.equal(f.connections.at(-1).closed, false); f.adapter.dispose();
+});
+
+test('aborting a new incremental prompt closes the retained session without retry', async () => {
+  const f = fixture(); const request = callOptions(); const a = await completed(f, request);
+  const controller = new AbortController();
+  const next = await started(f, { ...request, signal: controller.signal, messages: [...request.messages, a.logged, user('next')] });
+  controller.abort();
+  assert.equal([(await next.first).value, ...await collect(next.stream)].at(-1).reason.kind, 'aborted');
+  assert.equal(a.connection.closed, true); assert.equal(f.adapter.sessions.size, 0); assert.equal(f.connections.length, 1);
+});
+
+test('Unicode transcript pieces obey the code-point cap and failed loading cannot activate a task', async () => {
+  const f = fixture(); const request = callOptions({ tools: readTool, messages: [user('😀'.repeat(TRAE_MAX_INPUT_CHARS))] });
+  const done = collect(f.adapter.stream(request)); await tick();
+  const connection = f.connections[0];
+  assert.ok(Array.from(connection.promptParams.prompt[0].text).length <= TRAE_MAX_INPUT_CHARS);
+  assert.equal(connection.handlers.approveTool('read', 'native-1'), false);
+  connection.emit('ACK'); connection.finish({ stopReason: 'max_tokens' });
+  const chunks = await done;
+  assert.equal(chunks.at(-1).reason.failure.code, 'INVALID_RESPONSE');
+  assert.equal(chunks.some(chunk => chunk.type === 'text-delta'), false);
+  assert.equal(connection.closed, true); assert.equal(f.connections.length, 1);
 });

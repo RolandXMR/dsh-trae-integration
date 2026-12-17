@@ -73,8 +73,8 @@ async function installedRegression(root) {
       installUiRemote(ctx, controller, () => { refreshCount++; });
       ctx.effect(() => () => controller.dispose());
     }, { inject: ['typert', 'connection'] }));
-    assert.deepEqual(remoteMethods(host.traeIntegration).map(marker => marker.method), ['status', 'start', 'cancel', 'refresh']);
-    for (const action of ['status', 'start', 'refresh']) {
+    assert.deepEqual(remoteMethods(host.traeIntegration).map(marker => marker.method), ['status', 'start', 'cancel', 'refresh', 'signOut']);
+    for (const action of ['status', 'start', 'refresh', 'signOut']) {
       await assert.rejects(host.traeIntegration[action](), { code: 'trae/forbidden' });
     }
     await assert.rejects(host.traeIntegration.cancel('fixture-attempt'), { code: 'trae/forbidden' });
@@ -105,7 +105,7 @@ async function installedRegression(root) {
     });
     const panelFiber = await client.plugin(panelPlugin);
     const remote = client.remote.traeIntegration;
-    assert.equal(client.typert.remotes.list().length, 4);
+    assert.equal(client.typert.remotes.list().length, 5);
     let result = await remote.status();
     assert.equal(result.ok, true); assert.equal(result.value.configured, true);
     assert.equal(result.value.state, 'authorized'); assert.equal(result.value.modelCount, 1); assert.equal(modelReads, 1);
@@ -129,7 +129,7 @@ async function installedRegression(root) {
     assert.equal((await remote.status()).value.state, 'cancelled');
     const otherOwner = host.connection.createPeer({ principal: { kind: 'owner' } });
     peer = otherOwner;
-    for (const action of ['status', 'start', 'refresh']) {
+    for (const action of ['status', 'start', 'refresh', 'signOut']) {
       result = await remote[action](); assert.equal(result.ok, false); assert.equal(result.error.code, 'trae/forbidden');
     }
     result = await remote.cancel(attemptId); assert.equal(result.error.code, 'trae/forbidden'); assert.equal(beginCount, 1);
@@ -143,7 +143,7 @@ async function installedRegression(root) {
     await panelFiber.dispose(); assert.equal(client.typert.remotes.list().length, 0);
     await owned.dispose(); assert.equal(host.typert.local.get('traeIntegration/status'), undefined);
     await assert.rejects(host.typertGateway.invoke({ namespace: 'traeIntegration', method: 'start', args: {}, peer }), { code: 'gateway/definition-unavailable' });
-    assert.equal(UI_REMOTE.descriptors.length, 4);
+    assert.equal(UI_REMOTE.descriptors.length, 5);
     const projected = UI_REMOTE.descriptors[0].result.encode({ cliAvailable: true, configured: true, state: 'authorized', modelCount: 1,
       token: 'SECRET', notice: { message: 'Safe fixture', url: 'http://unsafe.invalid/', secret: 'SECRET' } });
     assert.equal(JSON.stringify(projected).includes('SECRET'), false); assert.equal(projected.notice.url, undefined);
@@ -152,10 +152,23 @@ async function installedRegression(root) {
     const model = { id: 'native', name: 'Native fixture model', description: 'Safe fixture description', contextWindow: 200_000,
       maxContextWindow: 1_000_000, supportsMaxMode: true, loadPercent: 575, reasoningInspection: 'inspected',
       reasoningEfforts: ['low', 'high'], defaultReasoningEffort: 'high' };
-    const safe = encode({ ...status, models: [{ ...model, _meta: { token: 'SECRET' }, access: { secret: 'SECRET' }, dailyQuota: { secret: 'SECRET' }, maxOutputTokens: 64_000 }] });
+    const safe = encode({ ...status, models: [{ ...model, _meta: { token: 'SECRET' }, access: { secret: 'SECRET' }, maxOutputTokens: 64_000 }] });
     assert.deepEqual(safe.models, [model]); assert.equal(safe.modelCount, safe.models.length); assert.doesNotMatch(JSON.stringify(safe), /SECRET|_meta|dailyQuota|maxOutputTokens|access/u);
     safe.models[0].reasoningEfforts.push('changed'); assert.deepEqual(model.reasoningEfforts, ['low', 'high']);
     assert.equal(encode(status).models, undefined); // Backward-compatible legacy count-only fixture.
+    const quotaStatus = encode({ ...status, account: 'fixture@example.com', models: [{ ...model, dailyQuota: { remaining: 74.16666, limit: 80, secret: 'SECRET' } }] });
+    assert.equal(quotaStatus.account, 'fixture@example.com');
+    assert.deepEqual(quotaStatus.models[0].dailyQuota, { remaining: 74.16666, limit: 80 });
+    assert.doesNotMatch(JSON.stringify(quotaStatus), /SECRET/u);
+    const total = encode({ ...status, quota: { remaining: 48.31455, limit: 80, reset: 1797544800, secret: 'SECRET' } });
+    assert.deepEqual(total.quota, { remaining: 48.31455, limit: 80, reset: 1797544800 }); assert.equal(JSON.stringify(total).includes('SECRET'), false);
+    assert.deepEqual(encode({ ...status, quota: { remaining: 0, limit: 80 } }).quota, { remaining: 0, limit: 80 });
+    for (const quota of [{ secret: 'SECRET' }, { remaining: 81, limit: 80 }, { remaining: 0, limit: 0 }, { remaining: 1, limit: 2, reset: 0 }, { remaining: 1, limit: 2, reset: 1.5 }]) {
+      assert.throws(() => encode({ ...status, quota }), TypeError);
+    }
+    for (const dailyQuota of [{ secret: 'SECRET' }, { remaining: -1, limit: 80 }, { remaining: 81, limit: 80 }, { remaining: 0, limit: 0 }]) {
+      assert.throws(() => encode({ ...status, models: [{ ...model, dailyQuota }] }), TypeError);
+    }
     for (const models of [null, [model, model], [{ ...model, id: 'x'.repeat(257) }], [{ ...model, name: 'x'.repeat(257) }],
       [{ ...model, description: 'x'.repeat(2049) }], [{ ...model, contextWindow: -1 }], [{ ...model, maxContextWindow: Infinity }],
       [{ ...model, supportsMaxMode: 'true' }], [{ ...model, loadPercent: -1 }], [{ ...model, loadPercent: NaN }], [{ ...model, loadPercent: 1_000_001 }],

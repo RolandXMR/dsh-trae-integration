@@ -137,7 +137,7 @@ export class ToolBridge {
     if (!item) throw failure('TRAE tool call disappeared before it could be recorded.', 'INVALID_RESPONSE');
     item.emitted = true;
   }
-  deliver(results, { tools = this.tools, context } = {}) {
+  deliver(results, { tools = this.tools, context, validateOnly = false } = {}) {
     if (this.closed) throw failure('DSH tool bridge already closed.', 'STREAM_CLOSED');
     const expected = [...this.pending].filter(([, item]) => item.emitted);
     if (!expected.length) throw failure('No parked DSH tool calls to resume.', 'INVALID_REPLAY_STATE');
@@ -170,6 +170,7 @@ export class ToolBridge {
     if (changed && [...this.pending.values()].some(item => !item.emitted && !isDeepStrictEqual(item.tool, revised.find(tool => tool.name === item.name)))) {
       throw failure('DSH tools changed while an unlogged native call still uses the old schema. Cancel this task; no result was released.', 'INVALID_REPLAY_STATE');
     }
+    if (validateOnly) return; // Validate a compacted rebuild without releasing old calls.
     const notification = changed ? this.notificationChannel() : undefined;
     if (changed && !notification) throw failure('TRAE did not open an MCP notification-capable stream. Revised tool schemas cannot safely resume this native run.', 'UNSUPPORTED_OPTION');
     this.tools = revised;

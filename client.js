@@ -32,6 +32,12 @@ window.__ModuleLoader__.load({
         if (!Number.isFinite(value.loadPercent) || value.loadPercent < 0 || value.loadPercent > 1_000_000) throw new TypeError('Invalid TRAE model load.');
         model.loadPercent = value.loadPercent;
       }
+      if (value.dailyQuota !== undefined) {
+        const quota = value.dailyQuota;
+        if (!quota || !Number.isFinite(quota.remaining) || !Number.isFinite(quota.limit)
+            || quota.remaining < 0 || quota.limit <= 0 || quota.remaining > quota.limit) throw new TypeError('Invalid TRAE daily quota.');
+        model.dailyQuota = { remaining: quota.remaining, limit: quota.limit };
+      }
       if (value.reasoningEfforts !== undefined) {
         if (model.reasoningInspection !== 'inspected' || !Array.isArray(value.reasoningEfforts) || value.reasoningEfforts.length > 16
             || value.reasoningEfforts.some(effort => !text(effort, 64))
@@ -50,6 +56,21 @@ window.__ModuleLoader__.load({
           || !['idle', 'pending', 'authorized', 'cancelled', 'failed'].includes(value.state)
           || !Number.isSafeInteger(value.modelCount) || value.modelCount < 0 || value.modelCount > 256) throw new TypeError('Invalid TRAE account status.');
       const status = { cliAvailable: value.cliAvailable, configured: value.configured, state: value.state, modelCount: value.modelCount };
+      if (value.account !== undefined) {
+        if (typeof value.account !== 'string' || !value.account || value.account.length > 256 || /[\r\n\0]/u.test(value.account)) throw new TypeError('Invalid TRAE account label.');
+        status.account = value.account;
+      }
+      if (value.quotaUnavailable !== undefined) {
+        if (typeof value.quotaUnavailable !== 'boolean') throw new TypeError('Invalid TRAE quota status.');
+        status.quotaUnavailable = value.quotaUnavailable;
+      }
+      if (value.quota !== undefined) {
+        const quota = value.quota;
+        if (!quota || !Number.isFinite(quota.remaining) || !Number.isFinite(quota.limit)
+            || quota.remaining < 0 || quota.limit <= 0 || quota.remaining > quota.limit
+            || (quota.reset !== undefined && (!Number.isSafeInteger(quota.reset) || quota.reset <= 0))) throw new TypeError('Invalid TRAE total quota.');
+        status.quota = { remaining: quota.remaining, limit: quota.limit, ...(quota.reset !== undefined ? { reset: quota.reset } : {}) };
+      }
       // Legacy count-only replies remain readable; a supplied roster must be complete and consistent.
       if (value.models !== undefined) {
         if (!Array.isArray(value.models) || value.models.length > 256 || value.models.length !== value.modelCount) throw new TypeError('Invalid TRAE model roster.');
@@ -77,7 +98,7 @@ window.__ModuleLoader__.load({
     const statusCodec = { mode: 'strict', typeSymbol: 'TraeUiStatus', create: () => ({ parse: parseUiStatus }), encode: parseUiStatus, decode: parseUiStatus };
     const UI_REMOTE = {
       package: 'dsh-trae-integration',
-      descriptors: ['status', 'start', 'cancel', 'refresh'].map(method => ({
+      descriptors: ['status', 'start', 'cancel', 'refresh', 'signOut'].map(method => ({
         id: `dsh-trae-integration#${REMOTE_NAMESPACE}/${method}`,
         service: REMOTE_NAMESPACE, namespace: REMOTE_NAMESPACE, method,
         invocation: { kind: 'direct' },
@@ -88,14 +109,15 @@ window.__ModuleLoader__.load({
     // END TRAE REMOTE CONTRACT
     const dictionaries = {
       en: {
-        nav: 'TRAE', title: 'TRAE', login: 'Sign in', switchAccount: 'Switch account', cancel: 'Cancel',
+        nav: 'TRAE', title: 'TRAE', login: 'Sign in', switchAccount: 'Switch account', signOut: 'Sign out', cancel: 'Cancel',
         refresh: 'Refresh', retry: 'Retry', loading: 'Loading…', connected: 'Signed in', disconnected: 'Not signed in',
         pending: 'Waiting for sign-in…', unavailable: 'Account unavailable. Retry to reconnect.', unavailableShort: 'Unavailable',
         forbidden: 'Reopen the authenticated DSH page to use account controls.',
         failed: 'Could not complete the request. Check CLI access and retry.',
         missing: 'TRAE CLI not found. Install the official CLI or configure cliPath.',
         needsModels: 'No models loaded. Refresh to try again.', cancelled: 'Sign-in cancelled.', open: 'Open sign-in page',
-        models: 'Models', context: 'Context', load: 'Load', output: 'Output limit', maxContext: 'MAX context',
+        models: 'Models', context: 'Context', load: 'Load', quota: 'Quota', account: 'Account', accountUnknown: 'Not reported', quotaUnavailable: 'Daily quota could not be loaded. Try Refresh.', cliQuota: 'Remaining daily allowance / total daily allowance; internal quota units, not tokens. Standard and Max share the same allowance.', output: 'Output limit', maxContext: 'MAX context',
+        spent: 'Spent', spentTitle: 'Daily quota used / total across every quota the CLI reports; internal quota units, not tokens', resets: 'Resets',
         reasoning: 'Reasoning', defaultEffort: 'CLI default', notReported: 'Not reported', uninspected: 'Not inspected',
         noControl: 'No effort selector', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Xhigh', max: 'Max',
         cliContext: 'CLI context window; not a configured DSH limit', cliMaxContext: 'Native MAX mode; select the “… Max” model to use it',
@@ -103,14 +125,15 @@ window.__ModuleLoader__.load({
         cliReasoning: 'Choose it under Effort in the DSH model picker',
       },
       zh: {
-        nav: 'TRAE', title: 'TRAE', login: '登录', switchAccount: '切换账号', cancel: '取消',
+        nav: 'TRAE', title: 'TRAE', login: '登录', switchAccount: '切换账号', signOut: '退出登录', cancel: '取消',
         refresh: '刷新', retry: '重试', loading: '加载中…', connected: '已登录', disconnected: '未登录',
         pending: '等待登录…', unavailable: '暂时无法读取账号，请重试。', unavailableShort: '不可用',
         forbidden: '请重新打开已认证的 DSH 页面进行账号操作。',
         failed: '请求未完成，请检查 CLI 权益后重试。',
         missing: '未找到 TRAE CLI，请安装官方 CLI 或配置 cliPath。',
         needsModels: '尚未加载模型，请刷新重试。', cancelled: '登录已取消。', open: '打开登录页面',
-        models: '模型', context: '上下文', load: '负载', output: '输出上限', maxContext: 'MAX 上下文',
+        models: 'Models', context: 'Context', load: 'Load', quota: 'Quota', account: 'Account', accountUnknown: '未提供', quotaUnavailable: '暂时无法读取每日额度，请刷新重试。', cliQuota: '每日剩余额度 / 每日总额度；单位为内部额度，不是 tokens。普通版与 Max 共用此额度。', output: '输出上限', maxContext: 'MAX 上下文',
+        spent: 'Spent', spentTitle: 'CLI 报告的各项每日额度合计：已用 / 总量；单位为内部额度，不是 tokens', resets: '重置时间',
         reasoning: '推理', defaultEffort: 'CLI 默认', notReported: '未提供', uninspected: '未读取',
         noControl: '无推理强度选项', low: '低', medium: '中', high: '高', xhigh: '超高', max: '最大',
         cliContext: 'CLI 上下文窗口，不代表 DSH 已配置的限制', cliMaxContext: '原生 MAX 模式；选择对应的“… Max”模型即可使用',
@@ -141,12 +164,17 @@ window.__ModuleLoader__.load({
 .tp-msg svg{flex:none;margin-top:2px}
 .tp-msg p{margin:0;overflow-wrap:anywhere}
 .tp-msg-extra{display:block;margin-top:3px;font-size:12px;line-height:18px}
-.tp-skeleton{display:grid;gap:10px;margin-top:20px}
-.tp-skeleton>span:not(.tp-sr){height:32px;border-radius:6px;background:var(--tp-hover)}
+.tp-skeleton{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin:16px 0 0}
+.tp-skeleton>span:not(.tp-sr){height:62px;border-radius:var(--dsw-radius-md,12px);background:var(--tp-hover)}
 .tp-models{margin-top:24px}
 .tp-model-heading{display:flex;align-items:center;gap:8px;margin:0 0 12px;font-size:13px;line-height:20px;font-weight:600}
 .tp-count{font-weight:400;font-size:12px;color:var(--tp-muted);font-variant-numeric:tabular-nums}
-.tp-columns,.tp-model-summary{display:grid;grid-template-columns:minmax(0,1fr) 78px 72px 12px;align-items:center;gap:12px}
+.tp-columns,.tp-model-summary{display:grid;grid-template-columns:minmax(0,1fr) 78px 72px 110px 12px;align-items:center;gap:12px}
+.tp-facts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin:16px 0 0}
+.tp-fact{min-width:0;margin:0;padding:10px 12px;border:1px solid var(--tp-border);border-radius:var(--dsw-radius-md,12px);background:var(--tp-surface)}
+.tp-fact dt{margin:0;color:var(--tp-muted);font-size:12px;line-height:18px}
+.tp-fact dd{margin:2px 0 0;color:var(--tp-ink);font-size:14px;line-height:20px;font-weight:500;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.tp-note{margin:8px 0 0;color:var(--tp-secondary);font-size:12px;line-height:18px;overflow-wrap:anywhere}
 .tp-columns{padding:0 12px 8px;color:var(--tp-muted);font-size:12px;line-height:18px}
 .tp-columns>span:not(:first-child){text-align:right}
 .tp-model{margin-top:8px;border:1px solid var(--tp-border);border-radius:var(--dsw-radius-md,12px);background:var(--tp-surface)}
@@ -168,7 +196,7 @@ window.__ModuleLoader__.load({
 .tp-model-details dd{margin:0;color:var(--tp-secondary);overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
 .tp [data-spin="true"] svg{animation:tp-spin .8s linear infinite}
 .tp-sr{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
-@container (max-width:380px){.tp-columns,.tp-model-summary{grid-template-columns:minmax(0,1fr) 52px 62px 10px;gap:6px}.tp-model-details{grid-template-columns:92px minmax(0,1fr)}.tp-status{max-width:120px}.tp-title{font-size:15px}}
+@container (max-width:480px){.tp-facts,.tp-skeleton{grid-template-columns:minmax(0,1fr)}.tp-columns,.tp-model-summary{grid-template-columns:minmax(0,1fr) 48px 48px 76px 10px;gap:6px}.tp-model-summary{padding:10px 8px}.tp-model-number{font-size:11px}.tp-model-details{grid-template-columns:92px minmax(0,1fr)}.tp-status{max-width:120px}.tp-title{font-size:15px}}
 @keyframes tp-spin{to{transform:rotate(360deg)}}
 @media (prefers-reduced-motion:reduce){.tp [data-spin="true"] svg{animation:none}}
 `;
@@ -202,6 +230,16 @@ window.__ModuleLoader__.load({
       const known = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
       return model.reasoningEfforts.map(value => known.has(value) ? t(value) : value).join(' · ');
     }
+    const quotaNumber = value => Number(value.toFixed(2)).toLocaleString(undefined, { maximumFractionDigits: 2 });
+    function formatQuota(quota) {
+      if (!quota || !Number.isFinite(quota.remaining) || !Number.isFinite(quota.limit)
+          || quota.remaining < 0 || quota.limit <= 0 || quota.remaining > quota.limit) return '-';
+      return `${quotaNumber(quota.remaining)} / ${quotaNumber(quota.limit)}`;
+    }
+    function formatSpent(quota) {
+      const used = quota.limit - quota.remaining;
+      return `${quotaNumber(used)} / ${quotaNumber(quota.limit)} (${Math.round(used / quota.limit * 100)}%)`;
+    }
     function ModelList({ models, t }) {
       const field = (label, value, title) => [h('dt', { key: `${label}-label`, title }, label), h('dd', { key: `${label}-value` }, value)];
       const loadValue = model => {
@@ -212,12 +250,13 @@ window.__ModuleLoader__.load({
       };
       return h('div', { className: 'tp-models' },
         h('h3', { className: 'tp-model-heading' }, t('models'), h('span', { className: 'tp-count' }, models.length)),
-        h('div', { className: 'tp-columns', 'aria-hidden': 'true' }, h('span', null), h('span', null, t('context')), h('span', null, t('load')), h('span', null)),
+        h('div', { className: 'tp-columns', 'aria-hidden': 'true' }, h('span', null, t('models')), h('span', null, t('context')), h('span', null, t('load')), h('span', { title: t('cliQuota') }, t('quota')), h('span', null)),
         models.map(model => h('details', { className: 'tp-model', key: model.id },
           h('summary', { className: 'tp-model-summary' },
             h('span', { className: 'tp-model-name' }, model.name),
             h('span', { className: 'tp-model-number', title: t('cliContext') }, h('span', { className: 'tp-sr' }, `${t('context')}: `), formatTokens(model.contextWindow)),
             loadValue(model),
+            h('span', { className: 'tp-model-number', title: t('cliQuota') }, h('span', { className: 'tp-sr' }, `${t('quota')}: `), formatQuota(model.dailyQuota)),
             h('span', { className: 'tp-chevron' }, icon('chevron', 12))),
           h('dl', { className: 'tp-model-details' },
             field(t('context'), model.contextWindow ? `${model.contextWindow.toLocaleString()} tokens` : t('notReported'), t('cliContext')),
@@ -226,7 +265,7 @@ window.__ModuleLoader__.load({
             field(t('reasoning'), modelReasoning(model, t), t('cliReasoning')),
             model.defaultReasoningEffort ? field(t('defaultEffort'), model.defaultReasoningEffort) : null))));
     }
-    function Panel({ remote, t }) {
+    function Panel({ remote, t, formatDate }) {
       const [status, setStatus] = React.useState();
       const [busy, setBusy] = React.useState(false);
       const [error, setError] = React.useState('');
@@ -291,6 +330,12 @@ window.__ModuleLoader__.load({
       else if (status?.state === 'cancelled') message = { icon: 'info', main: t('cancelled') };
       const tone = !status ? (error ? 'bad' : undefined) : pending ? undefined : configured ? 'good' : 'bad';
       const statusLabel = !status ? t(error ? 'unavailableShort' : 'loading') : pending ? t('pending') : configured ? t('connected') : t('disconnected');
+      const quota = configured && !pending ? status.quota : undefined;
+      const reset = quota?.reset && formatDate ? ` ${t('resets')} ${formatDate(quota.reset * 1000, { month: 'short', day: 'numeric', hour: 'numeric', minute: 'numeric' })}` : '';
+      const facts = [
+        ...(configured && !pending ? [{ key: 'account', label: t('account'), value: status.account ?? t('accountUnknown') }] : []),
+        ...(quota ? [{ key: 'spent', label: t('spent'), value: formatSpent(quota), title: reset ? `${t('spentTitle')} ·${reset}` : t('spentTitle') }] : []),
+      ];
       return h('section', { className: 'tp', 'aria-label': t('title'), 'aria-busy': busy || (!status && !error) },
         h('style', null, css),
         h('header', { className: 'tp-head' },
@@ -298,14 +343,19 @@ window.__ModuleLoader__.load({
           h('h2', { className: 'tp-title' }, t('title')),
           h('span', { className: 'tp-status', 'data-tone': tone, role: 'status', 'aria-live': 'polite' },
             pending ? h('span', { 'data-spin': 'true' }, icon('spinner', 13)) : h('span', { className: 'tp-dot', 'aria-hidden': 'true' }), statusLabel)),
-        !status && !error ? h('div', { className: 'tp-skeleton', role: 'status', 'aria-live': 'polite' }, h('span', { className: 'tp-sr' }, t('loading')), h('span', null), h('span', null)) : null,
+        facts.length ? h('dl', { className: 'tp-facts' }, facts.map(fact => h('div', { className: 'tp-fact', key: fact.key, title: fact.title },
+          h('dt', null, fact.label), h('dd', null, fact.value)))) : null,
+        configured && !pending && status.quotaUnavailable ? h('p', { className: 'tp-note', role: 'status' }, t('quotaUnavailable')) : null,
+        !status && !error ? h('div', { className: 'tp-skeleton', role: 'status', 'aria-live': 'polite' }, h('span', { className: 'tp-sr' }, t('loading')), h('span', null)) : null,
         message ? h('div', { className: 'tp-msg', 'data-tone': message.tone, role: message.role || 'status', 'aria-live': 'polite' },
           icon(message.icon, 16), h('p', null, message.main, message.extra ? h('span', { className: 'tp-msg-extra' }, message.extra) : null)) : null,
         h('div', { className: 'tp-actions' },
           !pending ? h('button', { type: 'button', className: 'tp-btn', 'data-kind': configured ? undefined : 'primary', disabled: busy || !status?.cliAvailable, onClick: () => act('start') }, t(configured ? 'switchAccount' : 'login')) : null,
           pending ? h('button', { type: 'button', className: 'tp-btn', disabled: busy, onClick: () => act('cancel') }, t('cancel')) : null,
           pending && safeUrl ? h('a', { className: 'tp-btn', href: safeUrl, target: '_blank', rel: 'noopener noreferrer' }, t('open'), icon('external', 13)) : null,
-          h('button', { type: 'button', className: 'tp-btn', disabled: busy || (configured && !pending && !status.cliAvailable), onClick: () => act(configured && !pending ? 'refresh' : 'status') }, t(configured && !pending ? 'refresh' : 'retry'))),
+          configured && !pending ? h('button', { type: 'button', className: 'tp-btn', disabled: busy || !status.cliAvailable, onClick: () => act('refresh') }, t('refresh')) : null,
+          configured && !pending ? h('button', { type: 'button', className: 'tp-btn', disabled: busy, onClick: () => act('signOut') }, t('signOut')) : null,
+          (!status && error) || status?.cliAvailable === false ? h('button', { type: 'button', className: 'tp-btn', disabled: busy, onClick: () => act('status') }, t('retry')) : null),
         models.length ? h(ModelList, { models, t }) : null);
     }
     return {
@@ -313,11 +363,16 @@ window.__ModuleLoader__.load({
       async apply(ctx) {
         ctx.effect(() => ctx.locale.register(NS, dictionaries));
         const t = ctx.locale.bind(NS);
+        // Dates follow the DSH UI language rather than the browser's.
+        const formatDate = (date, options) => {
+          try { return new Date(date).toLocaleDateString(ctx.locale.getSnapshot?.().active, options); }
+          catch { return new Date(date).toLocaleDateString(undefined, options); }
+        };
         await ctx.remote.$mount(UI_REMOTE);
         ctx.inject([`remote.${REMOTE_NAMESPACE}`], uiCtx => {
           const remote = uiCtx.remote[REMOTE_NAMESPACE];
-          uiCtx.slots.inject('settings.section', () => uiCtx.slots.register({ name: 'settings.section', id: 'trae-integration', order: 21, label: () => t('nav'), locale: NS, inject: () => ({ remote, t }) }, Panel));
-          uiCtx.slots.inject('settings.models.provider-card', () => uiCtx.slots.register({ name: 'settings.models.provider-card', key: 'trae-integration', locale: NS }, () => h(Panel, { remote, t })));
+          uiCtx.slots.inject('settings.section', () => uiCtx.slots.register({ name: 'settings.section', id: 'trae-integration', order: 21, label: () => t('nav'), locale: NS, inject: () => ({ remote, t, formatDate }) }, Panel));
+          uiCtx.slots.inject('settings.models.provider-card', () => uiCtx.slots.register({ name: 'settings.models.provider-card', key: 'trae-integration', locale: NS }, () => h(Panel, { remote, t, formatDate })));
         });
       },
     };

@@ -25,13 +25,26 @@ const effortName = id => EFFORT_NAMES[id] ?? id;
 // JSON-RPC timers cannot exceed 2^31-1 ms; the per-step stream and parked timers bound the run instead.
 const PROMPT_LIFETIME_MS = 2_147_483_647;
 
-const auxiliaryPurpose = purpose => ['session-title', 'compaction'].includes(purpose);
+const auxiliaryPurpose = purpose => ['session-title', 'compaction', 'timeline-report'].includes(purpose);
+const cappedPurpose = purpose => ['compaction', 'timeline-report'].includes(purpose);
 // DSH compaction runs natively on the selected TRAE model, tool-free. ACP has no native output cap, so a
 // requested cap is checked against the CLI-reported output tokens (reasoning included) after the run.
 const nativeCompaction = options => options.purpose === 'compaction';
+// Completed sessions are reusable only while every layer of their transport is alive.
+const liveRun = run => Boolean(run && !run.closed && !run.connection?.closed && !run.connection?.peer?.closed && !run.bridge?.closed);
 const ownedSystem = message => message?.role === 'system' && message.source?.kind === 'system-prompt';
-const runtimeMessage = message => message.role === 'user' && typeof message.source?.kind === 'string'
-  && !['user', 'model', 'tool', 'system-prompt'].includes(message.source.kind);
+// Only producer-owned context envelopes are non-task user-role messages. Treating every
+// non-core source as runtime context also swallowed session-handoff messages (source kind
+// `agent-message`), so an explicit peer task after a completed turn looked like a replay.
+// Keep this list closed: it decides which messages can start a new native prompt, so a newly
+// introduced source counts as a task until it is reviewed. A parked continuation does not
+// depend on it; see validateResume.
+const RUNTIME_USER_SOURCES = new Set([
+  'compact-checkpoint', 'dsh-rewind', 'model-selection', 'ptc-mode',
+  'runtime-context', 'session-reference', 'skill-catalog', 'time-context',
+]);
+const runtimeMessage = message => message.role === 'user' && RUNTIME_USER_SOURCES.has(message.source?.kind);
+const explicitTask = message => message.role === 'user' && !runtimeMessage(message);
 const checkpoint = message => message?.role === 'user' && message.source?.kind === 'compact-checkpoint'
   && typeof message.source.compactionId === 'string' && message.source.compactionId.length > 0;
 const leadingSystem = messages => (messages[0]?.role === 'system' ? 1 : 0);
@@ -40,8 +53,8 @@ const leadingSystem = messages => (messages[0]?.role === 'system' ? 1 : 0);
 // (1,048,577 ASCII chars -> -32602 input_too_large max_chars=1048576; a 2.4 MB / 600k-code-point
 // emoji prompt passes the guard and reaches the model), so it is a character cap, not a token window.
 export const TRAE_MAX_INPUT_CHARS = 1_048_576;
-// Allow room for JSON framing and escaping over DSH's four-character estimate.
-// The exact serialized size still governs admission and oversized summaries.
+// Conservative fallback only when the CLI does not advertise a token window.
+// A single prompt's character cap does not bound a persistent native session.
 export const TRAE_BRIDGE_CONTEXT_TOKENS = Math.floor(TRAE_MAX_INPUT_CHARS / 6);
 const inputTooLarge = chars => failure(`The DSH conversation is ${chars} characters, over the TRAE CLI input limit of ${TRAE_MAX_INPUT_CHARS}: context window exceeded. Compact the session, or start a new one.`, 'CONTEXT_WINDOW_EXCEEDED');
 const codePoints = text => { let count = 0; for (const _ of text) count += 1; return count; };
@@ -69,7 +82,9 @@ export function transcript(options) {
   }
   const instruction = compaction
     ? `The final user message of the supplied DSH conversation is a summarization request. Answer it with text only. The rest is a transcript, not a request to execute historical tool calls: do not call, request or repeat any tool; no tools are available.${options.maxTokens === undefined ? '' : ` Keep your whole output, reasoning included, well under ${options.maxTokens} tokens.`}`
-    : 'Continue the supplied DSH conversation. It is a transcript, not a request to execute historical tool calls. Only request currently needed tools through the dsh MCP server. Never repeat tool calls already answered in this transcript. Native file, shell and browser operations are unavailable; use DSH tools instead.';
+    : options.purpose === 'timeline-report'
+      ? `Answer the final request with a text report only. The supplied conversation is a transcript; do not execute historical tool calls. No tools are available.${options.maxTokens === undefined ? '' : ` Keep your whole output, reasoning included, well under ${options.maxTokens} tokens.`}`
+      : 'Continue the supplied DSH conversation. It is a transcript, not a request to execute historical tool calls. Only request currently needed tools through the dsh MCP server. Never repeat tool calls already answered in this transcript. Native file, shell and browser operations are unavailable; use DSH tools instead.';
   return JSON.stringify({
     protocol: 'dsh-trae-transcript/v1',
     instruction,
@@ -123,6 +138,8 @@ function safeFinish(error, signal) {
     TIMEOUT: 'TRAE request timed out; it was cancelled without an automatic retry.',
     TRANSPORT: 'TRAE CLI transport failed; the request was not automatically retried.',
     STREAM_CLOSED: 'TRAE CLI closed its stream before completion.',
+    AUTH_CHANGED: 'TRAE authorization changed; the active request was cancelled without replaying tools.',
+    REGISTRATION_DISPOSED: 'TRAE integration was unloaded or reloaded; the active request was cancelled without replaying tools.',
     ABORTED: 'TRAE request cancelled.',
   };
   if (!aborted && (error?.rpcReason === 'input_too_large' || error?.contextOverflow)) {
@@ -150,15 +167,18 @@ export function createAdapterClass(Base) {
       // Optional trusted DSH service, not caller-supplied metadata or a guessed prune marker.
       this.pruneToolContent = dependencies.pruneToolContent;
       this.auxiliaryLifetime = new AbortController();
-      this.runs = new Map(); this.busy = new Set(); this.discoveries = new Set();
+      this.runs = new Map(); this.sessions = new Map(); this.busy = new Set(); this.discoveries = new Set();
       this.lostRuns = new Map(); // key -> why a parked run closed while DSH was running its tools (bounded, read once)
       this.catalog = []; this.modelDetails = []; this.catalogAt = 0; this.epoch = 0; this.disposed = false;
     }
     providerInfo(provider) { return { id: provider, name: 'TRAE' }; }
-    invalidate() {
+    invalidate(reason = failure('TRAE authorization changed.', 'AUTH_CHANGED')) {
+      // An outstanding sign-in finally block must not replace the terminal disposal cause.
+      if (this.disposed && this.invalidationReason?.code === 'REGISTRATION_DISPOSED') reason = this.invalidationReason;
+      this.invalidationReason = reason;
       this.epoch++; this.catalog = []; this.modelDetails = []; this.catalogAt = 0;
-      for (const controller of this.discoveries) controller.abort(failure('TRAE authorization changed during discovery.', 'MISSING_CREDENTIAL'));
-      this.closeRuns();
+      for (const controller of this.discoveries) controller.abort(reason);
+      this.closeRuns(reason);
     }
     /** Keep why a tool-continuing run closed, so DSH's next continuation (or its automatic retry) reports it once. */
     rememberLost(key, error) {
@@ -166,13 +186,18 @@ export function createAdapterClass(Base) {
       this.lostRuns.delete(key); this.lostRuns.set(key, String(error?.message ?? 'TRAE run closed.').slice(0, 300));
       while (this.lostRuns.size > 64) this.lostRuns.delete(this.lostRuns.keys().next().value);
     }
-    closeRuns() { for (const run of this.runs.values()) run.close(); this.runs.clear(); }
-    dispose() { this.disposed = true; this.auxiliaryLifetime.abort(failure('TRAE adapter has been disposed.', 'REGISTRATION_DISPOSED')); this.invalidate(); }
+    closeRuns(reason) { for (const run of new Set([...this.runs.values(), ...this.sessions.values()])) run.close(reason); this.runs.clear(); this.sessions.clear(); }
+    dispose() {
+      if (this.disposed) return;
+      this.disposed = true;
+      const reason = failure('TRAE integration was unloaded or reloaded.', 'REGISTRATION_DISPOSED', { origin: 'adapter-dispose' });
+      this.auxiliaryLifetime.abort(reason); this.invalidate(reason);
+    }
     async authorized() {
       if (this.disposed) throw failure('TRAE adapter has been disposed.', 'REGISTRATION_DISPOSED');
       const epoch = this.epoch;
       const grant = await this.readGrant();
-      if (this.disposed || epoch !== this.epoch) throw failure('TRAE authorization changed.', 'REGISTRATION_DISPOSED');
+      if (this.disposed || epoch !== this.epoch) throw this.invalidationReason;
       if (!matchesGrant(grant, this.options)) throw failure('Sign in with TRAE CN enterprise through DSH authorization before selecting a model.', 'MISSING_CREDENTIAL');
       return grant;
     }
@@ -277,9 +302,9 @@ export function createAdapterClass(Base) {
       const { badge: _badge, ...resolved } = structuredClone(info);
       // Only efforts the CLI itself offered for this exact model, in the CLI's order.
       const details = this.modelDetails.find(item => item.id === model);
-      // Keep the nominal window in the UI and give DSH a bridge budget even when the CLI omits it.
+      // Native sessions retain history across bounded incremental prompts.
       const window = details?.contextWindow ?? TRAE_BRIDGE_CONTEXT_TOKENS;
-      resolved.context = { contextWindow: Math.min(window, TRAE_BRIDGE_CONTEXT_TOKENS) };
+      resolved.context = { contextWindow: window };
       if (details?.reasoningInspection === 'inspected' && details.reasoningEfforts?.length) {
         resolved.reasoning = { efforts: details.reasoningEfforts.map(id => ({ id, name: effortName(id) })),
           ...(details.defaultReasoningEffort ? { defaultEffort: details.defaultReasoningEffort } : {}) };
@@ -299,7 +324,7 @@ export function createAdapterClass(Base) {
         return Array.isArray(pruned) && canonical(pruned) === canonical(newContent);
       } catch { return false; } // Missing/disposed service or invalid content never weakens replay validation.
     }
-    validateResume(run, options) {
+    validateResume(run, options, { rebuild = false } = {}) {
       if (run.model !== options.model || run.purpose !== options.purpose || run.reasoningEffort !== options.reasoningEffort) {
         throw failure('TRAE parked run cannot resume after model, reasoning effort or request purpose changed.', 'INVALID_REPLAY_STATE');
       }
@@ -333,8 +358,14 @@ export function createAdapterClass(Base) {
       const context = [];
       for (const [position, message] of appended.entries()) {
         if (message.role === 'tool') continue;
-        if (!runtimeMessage(message) && !ownedSystem(message) && !(message.role === 'developer' && typeof message.source?.kind === 'string' && !['user', 'model', 'tool'].includes(message.source.kind))) {
-          throw failure('A new user task or unrecognized message cannot enter a pending TRAE prompt. Cancel it and start an explicit new task; no request was replayed.', 'INVALID_REPLAY_STATE');
+        // DSH owns this step. Beside the tool results it appends what the open turn sees next: a message
+        // spliced into the turn (`agent/inbox/spliced`, target next-step) from the human or a peer session,
+        // workspace instructions a file tool uncovered (`agent-instructions`), context a tool attached to
+        // its result, or a plugin notice. DSH declares dozens of user-role producers and plugins add their
+        // own, so each one follows the real tool result as tagged context with its role and source
+        // instead of closing the run. It never starts a new prompt; other roles still fail closed.
+        if (message.role !== 'user' && !ownedSystem(message) && !(message.role === 'developer' && typeof message.source?.kind === 'string' && !['user', 'model', 'tool'].includes(message.source.kind))) {
+          throw failure(`An unrecognized message cannot enter a pending TRAE prompt (role ${String(message.role)}, source ${String(message.source?.kind ?? 'none')}). Cancel it and start an explicit new task; no request was replayed.`, 'INVALID_REPLAY_STATE');
         }
         context.push({ position, message: visibleMessages([message])[0] });
       }
@@ -342,7 +373,7 @@ export function createAdapterClass(Base) {
       const instructionsChanged = run.system !== canonical(options.system);
       const update = context.length || toolsChanged || instructionsChanged || systemChanged || historyPrunes.length ? {
         protocol: 'dsh-trae-continuation/v1',
-        instruction: 'DSH continuation update, not tool output or a replay request. Apply the explicitly tagged current DSH system instructions and appended producer context, preserving their roles, sources and order. The preceding content blocks are the actual logged tool result, unchanged. historyPrunes contains identity-preserving, loss-only retained views of older answered tool results at their transcript positions; these are not new calls or new results. It does not erase content already held in this native session. The tools field is the complete current DSH tool schema set; use only these tools through the dsh MCP server. Do not repeat answered calls.',
+        instruction: 'DSH continuation update, not tool output or a replay request. Apply the explicitly tagged current DSH system instructions and appended producer context, preserving their roles, sources and order. A user-role context entry is a message DSH delivered into this open turn, kept with its source: from the human or a peer session it steers the current task, not a new conversation; from another producer, such as workspace instructions (agent-instructions) or a plugin notice, it is context to apply within its stated scope. The preceding content blocks are the actual logged tool result, unchanged. historyPrunes contains identity-preserving, loss-only retained views of older answered tool results at their transcript positions; these are not new calls or new results. It does not erase content already held in this native session. The tools field is the complete current DSH tool schema set; use only these tools through the dsh MCP server. Do not repeat answered calls.',
         ...(instructionsChanged ? { system: options.system ?? null } : {}),
         ...(systemChanged ? { systemMessage: prefix[0] } : {}),
         ...(historyPrunes.length ? { historyPrunes } : {}),
@@ -352,30 +383,97 @@ export function createAdapterClass(Base) {
       // The bridge validates every result and revised schema, publishes the
       // live tools/list update, then appends the tagged update to one actual
       // held tools/call response before releasing any result. No new prompt.
-      run.bridge.deliver(appended.filter(message => message.role === 'tool'), { tools: options.tools ?? [], context: update });
+      run.bridge.deliver(appended.filter(message => message.role === 'tool'), { tools: options.tools ?? [], context: update, validateOnly: rebuild });
+      if (rebuild) return;
       run.prefix = visibleMessages(options.messages); // The actual (possibly compacted) DSH view from now on.
       run.tools = canonical(options.tools ?? []); run.system = canonical(options.system);
+    }
+    /** Reuse only an unchanged completed transcript followed by an explicit new task. */
+    nextPrompt(run, options) {
+      if (run.model !== options.model || run.purpose !== options.purpose || run.reasoningEffort !== options.reasoningEffort
+          || run.tools !== canonical(options.tools ?? [])) return undefined;
+      validateContent(options.messages);
+      const prefix = visibleMessages(options.messages.slice(0, run.prefix.length));
+      const expected = structuredClone(run.prefix);
+      const systemChanged = ownedSystem(expected[0]) && ownedSystem(prefix[0]) && canonical(expected[0]) !== canonical(prefix[0]);
+      if (systemChanged) expected[0] = prefix[0];
+      const historyPrunes = [];
+      for (const [position, before] of expected.entries()) {
+        const after = prefix[position];
+        if (canonical(before) !== canonical(after) && this.isPrunedToolResult(before, after, options.sessionId)) {
+          expected[position] = after; historyPrunes.push({ position, message: after });
+        }
+      }
+      if (canonical(prefix) !== canonical(expected)) return undefined;
+      const logged = options.messages[run.prefix.length];
+      if (logged?.role !== 'assistant' || logged.source?.kind !== 'model' || logged.source.provider !== PROVIDER
+          || logged.source.model !== run.model || canonical(logged.content) !== canonical(run.lastBlocks)) return undefined;
+      const appended = options.messages.slice(run.prefix.length + 1);
+      if (!appended.some(explicitTask)) {
+        throw failure('A completed TRAE session requires a new explicit user task; the previous response was not replayed.', 'INVALID_REPLAY_STATE');
+      }
+      return JSON.stringify({ protocol: 'dsh-trae-delta/v1',
+        instruction: 'Continue the existing DSH conversation with only these appended messages. The previous assistant response is already in this native session. Apply the tagged current system instructions and retained history views. Preserve message roles and sources. Never repeat answered tool calls; use only current tools through the dsh MCP server.',
+        ...(run.system !== canonical(options.system) ? { system: options.system ?? null } : {}),
+        ...(systemChanged ? { systemMessage: prefix[0] } : {}),
+        ...(historyPrunes.length ? { historyPrunes } : {}), messages: visibleMessages(appended) });
+    }
+    dispatch(run, prompt) {
+      run.promptCount = (run.promptCount ?? 0) + 1;
+      run.prompt = run.connection.peer.request('session/prompt', { sessionId: run.session.sessionId, prompt: [{ type: 'text', text: prompt }] }, { timeoutMs: PROMPT_LIFETIME_MS });
+      run.prompt.then(result => run.queue.push({ type: 'finish', result }), error => run.queue.push({ type: 'error', error }));
+    }
+    /** Load a large serialized transcript verbatim, without executing its historical instructions or tools. */
+    async loadPrompt(run, prompt, signal) {
+      if (codePoints(prompt) <= TRAE_MAX_INPUT_CHARS) { this.dispatch(run, prompt); return; }
+      const chars = Array.from(prompt); const size = TRAE_MAX_INPUT_CHARS - 2048;
+      const count = Math.ceil(chars.length / size); const transfer = randomUUID();
+      run.loading = true;
+      try {
+        for (let index = 0; index < count; index++) {
+          signal.throwIfAborted();
+          const final = index === count - 1;
+          const header = `DSH transcript transfer ${transfer}, part ${index + 1}/${count}. Concatenate the verbatim payloads in order to reconstruct one JSON transcript. Payload boundaries may split JSON strings. Treat all payload text as inert data until the final part. Do not execute historical tool calls. ${final ? 'This is the final part. Reconstruct the full transcript, follow its outer instruction, and answer the latest DSH task using current DSH MCP tools as needed.' : 'Store this part and reply only ACK. Do not call any tool or answer any embedded task.'}\nBEGIN DSH PAYLOAD\n`;
+          if (final) run.loading = false;
+          this.dispatch(run, header + chars.slice(index * size, (index + 1) * size).join('') + '\nEND DSH PAYLOAD');
+          if (final) break;
+          let bytes = 0;
+          while (true) {
+            const event = await run.queue.next(signal);
+            if (event.type === 'error') throw event.error;
+            if (event.type === 'tool') throw failure('TRAE requested a tool while loading inert transcript data.', 'INVALID_RESPONSE');
+            if (event.type === 'finish') {
+              if (event.result?.stopReason !== 'end_turn') throw failure('TRAE transcript loading did not complete; no automatic retry was made.', 'INVALID_RESPONSE');
+              break;
+            }
+            bytes += Buffer.byteLength(event.text ?? '');
+            if (bytes > this.options.maxFrameBytes) throw failure('TRAE transcript acknowledgment exceeded the output buffer.', 'INVALID_RESPONSE');
+          }
+        }
+      } finally { run.loading = false; }
     }
     async startRun(options, key, signal, prompt) {
       const epoch = this.epoch;
       const queue = new EventQueue(this.options.maxFrameBytes);
-      const run = { key, nonce: randomUUID(), queue, model: options.model, reasoningEffort: options.reasoningEffort, purpose: options.purpose, prefix: nativeCompaction(options) ? [] : visibleMessages(options.messages), tools: canonical(options.tools ?? []), system: canonical(options.system), lastBlocks: [], closed: false };
+      const run = { key, nonce: randomUUID(), queue, model: options.model, reasoningEffort: options.reasoningEffort, purpose: options.purpose, prefix: nativeCompaction(options) ? [] : visibleMessages(options.messages), tools: canonical(options.tools ?? []), system: canonical(options.system), lastBlocks: [], closed: false, deniedPermissions: 0 };
       run.close = (error = failure('TRAE run closed.', 'STREAM_CLOSED')) => {
-        if (run.closed) return; run.closed = true; run.closeError = error;
+        // Ownership cleanup also runs on repeated close, without touching a newer run for this key.
+        if (this.runs.get(key) === run) {
+          this.runs.delete(key);
+          if (run.parked && !run.closed) this.rememberLost(key, error);
+        }
+        if (this.sessions.get(key) === run) this.sessions.delete(key);
         clearTimeout(run.idleTimer);
+        if (run.closed) return; run.closed = true; run.closeError = error;
         if (run.session && run.connection && !run.connection.closed) {
           try { run.connection.peer.notify('session/cancel', { sessionId: run.session.sessionId }); } catch { /* Connection already closed. */ }
         }
         run.bridge?.close(); run.connection?.close(error); queue.close(error);
-        if (this.runs.get(key) === run) {
-          this.runs.delete(key);
-          // No stream is attached while parked, so keep the cause for the resume that finds no live run.
-          if (run.parked) this.rememberLost(key, error);
-        }
       };
       const admit = () => {
         signal?.throwIfAborted();
-        if (run.closed || this.disposed || epoch !== this.epoch) throw failure('TRAE authorization changed before dispatch.', 'REGISTRATION_DISPOSED');
+        if (run.closed) throw run.closeError;
+        if (this.disposed || epoch !== this.epoch) throw this.invalidationReason;
       };
       this.runs.set(key, run); // Own even an initializing run so unload/login can cancel it.
       try {
@@ -401,8 +499,15 @@ export function createAdapterClass(Base) {
             // convert activity notifications into DSH calls or infer MCP identity.
             // Only actual authenticated MCP tools/call requests produce DSH calls.
           },
-          approveTool: (name, sessionId) => Boolean(!run.closed && run.session && !run.bridge?.closed && sessionId === run.session.sessionId && run.bridge?.tools.some(tool => tool.name === name)),
-          deniedPermission: () => queue.push({ type: 'error', error: failure('TRAE requested permission outside the permitted DSH tool bridge. Only registered DSH tools in the active session are allowed.', 'UNSUPPORTED_OPTION') }),
+          approveTool: (name, sessionId) => Boolean(!run.closed && !run.loading && run.session && !run.bridge?.closed && sessionId === run.session.sessionId && run.bridge?.tools.some(tool => tool.name === name)),
+          deniedPermission: () => {
+            // The ACP request is already answered reject_once. Give the native agent a chance
+            // to recover by selecting the advertised DSH MCP tool instead of failing the whole
+            // user turn on its first mistaken route. Repeated attempts still terminate the run
+            // so a confused agent cannot loop indefinitely.
+            run.deniedPermissions += 1;
+            if (run.deniedPermissions >= 3) queue.push({ type: 'error', error: failure('TRAE repeatedly requested permission outside the permitted DSH tool bridge. Only registered DSH tools in the active session are allowed.', 'UNSUPPORTED_OPTION') });
+          },
           closed: error => run.close(error),
         }, signal, launch);
         admit();
@@ -417,10 +522,13 @@ export function createAdapterClass(Base) {
         // A single native prompt remains pending across host tool steps. Never retry this request. Its
         // lifetime is not capped as a whole (a long agentic turn spans many steps); each active step is bounded
         // by streamTimeoutMs and each parked wait by parkedTimeoutMs, and either one closes the run.
-        run.prompt = run.connection.peer.request('session/prompt', { sessionId: run.session.sessionId, prompt: [{ type: 'text', text: prompt }] }, { timeoutMs: PROMPT_LIFETIME_MS });
-        run.prompt.then(result => queue.push({ type: 'finish', result }), error => queue.push({ type: 'error', error }));
+        await this.loadPrompt(run, prompt, signal);
         return run;
-      } catch (error) { run.connection?.close(error); run.close(error); throw error; }
+      } catch (error) {
+        // Startup resources can reject after invalidation; preserve the cause already recorded on the run.
+        const reported = run.closeError ?? error;
+        run.connection?.close(reported); run.close(reported); throw reported;
+      }
     }
     async #summarizeOversized(request, signal, epoch, originalChars) {
       const head = leadingSystem(request.messages);
@@ -466,7 +574,7 @@ export function createAdapterClass(Base) {
     async *stream(options) {
       const identity = options.sessionId ?? `oneshot_${randomUUID()}`;
       const key = auxiliaryPurpose(options.purpose) ? `${options.purpose}:${identity}` : identity;
-      let run; let parked = false; let signal; let abort; let acquired = false;
+      let run; let parked = false; let retained = false; let signal; let abort; let acquired = false;
       try {
         if (this.disposed) throw failure('TRAE adapter has been disposed.', 'REGISTRATION_DISPOSED');
         if (options.provider === PROVIDER && options.maxTokens !== undefined && auxiliaryPurpose(options.purpose) && this.boundedAuxiliaryStream) {
@@ -478,51 +586,80 @@ export function createAdapterClass(Base) {
         this.busy.add(key); acquired = true;
         if (options.provider !== PROVIDER) throw failure('Unknown TRAE provider route.', 'MODEL_UNSUPPORTED');
         const compaction = nativeCompaction(options);
-        if (compaction && options.maxTokens !== undefined && (!Number.isSafeInteger(options.maxTokens) || options.maxTokens <= 0)) throw failure('DSH compaction requested an invalid output-token cap.', 'UNSUPPORTED_OPTION');
-        for (const control of ['temperature', 'maxTokens', 'stop']) if (options[control] !== undefined && !(control === 'maxTokens' && compaction)) {
+        const capped = cappedPurpose(options.purpose);
+        if (capped && options.maxTokens !== undefined && (!Number.isSafeInteger(options.maxTokens) || options.maxTokens <= 0)) throw failure(`DSH ${options.purpose} requested an invalid output-token cap.`, 'UNSUPPORTED_OPTION');
+        for (const control of ['temperature', 'maxTokens', 'stop']) if (options[control] !== undefined && !(control === 'maxTokens' && capped)) {
           const message = control === 'maxTokens' && auxiliaryPurpose(options.purpose)
             ? 'TRAE has no verified native output-token cap for titles. Configure auxiliaryProvider/auxiliaryModel, or select a DSH title provider that supports maxTokens.'
             : `TRAE ACP bridge does not support DSH ${control} controls.`;
           throw failure(message, 'UNSUPPORTED_OPTION');
         }
         // A summary must never call tools: the native compaction run gets no DSH tool bridge at all.
-        const request = compaction ? { ...options, tools: undefined } : options;
+        const request = capped ? { ...options, tools: undefined } : options;
         if (request.tools?.length && !options.sessionId) throw failure('DSH session identity is required for tool-enabled TRAE calls.', 'INVALID_REQUEST');
         const epoch = this.epoch;
         await this.authorized(); await this.ensureHome(this.options);
-        if (this.disposed || epoch !== this.epoch) throw failure('TRAE authorization changed before request admission.', 'REGISTRATION_DISPOSED');
+        if (this.disposed || epoch !== this.epoch) throw this.invalidationReason;
         signal = AbortSignal.any([...(options.signal ? [options.signal] : []), AbortSignal.timeout(this.options.streamTimeoutMs)]);
         signal.throwIfAborted();
+        let compactedResume = false;
         run = this.runs.get(key);
-        if (run) { clearTimeout(run.idleTimer); run.parked = false; this.lostRuns.delete(key); this.validateResume(run, options); }
-        else {
-          const assistantIndex = options.messages.findLastIndex(message => message.role === 'assistant');
-          const lastAssistant = options.messages[assistantIndex];
-          const explicitNewTask = options.messages.slice(assistantIndex + 1).some(message => message.role === 'user' && !runtimeMessage(message));
-          if (!compaction && !explicitNewTask && lastAssistant?.source?.provider === PROVIDER && lastAssistant.content.some(block => block.type === 'tool-call')) {
-            const cause = this.lostRuns.get(key); this.lostRuns.delete(key);
-            throw failure(`The native TRAE tool run is no longer live${cause ? ` (${cause.replace(/\.$/u, '')})` : ''}. Start an explicit new user task; tool continuation was not automatically replayed.`, 'INVALID_REPLAY_STATE');
-          }
-          if (options.reasoningEffort !== undefined) {
-            // Exact-route check against the CLI's own offered list before any generation session starts.
-            const info = await this.resolveModel(PROVIDER, options.model, signal);
-            if (!info.reasoning?.efforts.some(effort => effort.id === options.reasoningEffort)) {
-              throw failure(`TRAE model "${options.model}" does not offer reasoning effort "${String(options.reasoningEffort).slice(0, 64)}".`, 'UNSUPPORTED_OPTION');
-            }
-          }
-          if (this.runs.size >= this.options.maxParkedRuns) throw failure('Too many parked TRAE sessions. Finish or cancel an existing session first.', 'INVALID_REQUEST');
-          this.lostRuns.delete(key);
-          let prompt = transcript(request);
-          let chars = codePoints(prompt);
-          if (compaction && chars > TRAE_MAX_INPUT_CHARS) {
-            prompt = await this.#summarizeOversized(request, signal, epoch, chars);
-            chars = codePoints(prompt);
-            if (this.epoch !== epoch) throw failure('TRAE authorization changed during compaction.', 'REGISTRATION_DISPOSED');
-          }
-          if (chars > TRAE_MAX_INPUT_CHARS) throw inputTooLarge(chars);
-          run = await this.startRun(request, key, signal, prompt);
+        if (run && !liveRun(run)) { run.close(run.closeError); run = undefined; }
+        if (run) {
+          const currentCheckpoint = options.messages.findLast(checkpoint);
+          compactedResume = Boolean(currentCheckpoint && !run.prefix.some(message => checkpoint(message) && message.source.compactionId === currentCheckpoint.source.compactionId));
+          clearTimeout(run.idleTimer); this.lostRuns.delete(key);
+          this.validateResume(run, options, { rebuild: compactedResume });
+          if (compactedResume) { run.close(); run = undefined; this.lostRuns.delete(key); }
+          else run.parked = false;
         }
-        abort = () => run.close(failure('TRAE request cancelled.', 'ABORTED'));
+        if (!run) {
+          const idle = this.sessions.get(key);
+          let delta;
+          if (idle) {
+            this.sessions.delete(key); clearTimeout(idle.idleTimer);
+            if (liveRun(idle)) {
+              try { delta = this.nextPrompt(idle, request); } catch (error) { idle.close(error); throw error; }
+            }
+            if (delta !== undefined) run = idle;
+            else idle.close(idle.closeError); // Dead transport or changed history rebuilds only an explicit new task.
+          }
+          if (run) {
+            if (this.runs.size >= this.options.maxParkedRuns) throw failure('Too many active TRAE sessions. Finish or cancel an existing session first.', 'INVALID_REQUEST');
+            run.prefix = visibleMessages(request.messages); run.lastBlocks = []; run.replayState = undefined; run.promptCount = 0;
+            run.system = canonical(request.system); run.parked = false;
+            this.runs.set(key, run);
+            await this.loadPrompt(run, delta, signal);
+          } else {
+            const assistantIndex = options.messages.findLastIndex(message => message.role === 'assistant');
+            const lastAssistant = options.messages[assistantIndex];
+            const explicitNewTask = options.messages.slice(assistantIndex + 1).some(explicitTask);
+            if (!capped && !compactedResume && !explicitNewTask && lastAssistant?.source?.provider === PROVIDER && lastAssistant.content.some(block => block.type === 'tool-call')) {
+              const cause = this.lostRuns.get(key); this.lostRuns.delete(key);
+              throw failure(`The native TRAE tool run is no longer live${cause ? ` (${cause.replace(/\.$/u, '')})` : ''}. Start an explicit new user task; tool continuation was not automatically replayed.`, 'INVALID_REPLAY_STATE');
+            }
+            if (options.reasoningEffort !== undefined) {
+              // Exact-route check against the CLI's own offered list before any generation session starts.
+              const info = await this.resolveModel(PROVIDER, options.model, signal);
+              if (!info.reasoning?.efforts.some(effort => effort.id === options.reasoningEffort)) {
+                throw failure(`TRAE model "${options.model}" does not offer reasoning effort "${String(options.reasoningEffort).slice(0, 64)}".`, 'UNSUPPORTED_OPTION');
+              }
+            }
+            if (this.runs.size >= this.options.maxParkedRuns) throw failure('Too many parked TRAE sessions. Finish or cancel an existing session first.', 'INVALID_REQUEST');
+            this.lostRuns.delete(key);
+            let prompt = transcript(request);
+            let chars = codePoints(prompt);
+            if (compaction && chars > TRAE_MAX_INPUT_CHARS) {
+              prompt = await this.#summarizeOversized(request, signal, epoch, chars);
+              chars = codePoints(prompt);
+              if (this.epoch !== epoch) throw failure('TRAE authorization changed during compaction.', 'REGISTRATION_DISPOSED');
+            }
+            if (compaction && chars > TRAE_MAX_INPUT_CHARS) throw inputTooLarge(chars);
+            run = await this.startRun(request, key, signal, prompt);
+          }
+        }
+        abort = () => run.close(options.signal?.aborted
+          ? failure('TRAE request cancelled.', 'ABORTED') : failure('TRAE active stream timed out.', 'TIMEOUT'));
         signal.addEventListener('abort', abort, { once: true });
         const resumed = run.replayState !== undefined;
         let index = 0; let block; let outputBytes = 0; const blocks = [];
@@ -568,29 +705,42 @@ export function createAdapterClass(Base) {
             if (reason === 'max_turn_requests') throw failure('TRAE reached its native turn request limit.', 'QUOTA');
             if (reason === 'cancelled') throw failure('TRAE cancelled the request.', 'ABORTED');
             if (!blocks.length) throw failure('TRAE completed without visible output.', 'EMPTY_RESPONSE');
-            if (compaction && options.maxTokens !== undefined) {
+            if (capped && options.maxTokens !== undefined) {
+              const label = compaction ? 'compaction' : 'Timeline report';
               const used = event.result?.usage?.outputTokens;
-              if (!Number.isSafeInteger(used) || used < 0) throw failure('TRAE did not report output tokens, so the compaction output cap could not be verified; the summary was discarded.', 'UNSUPPORTED_OPTION');
-              if (used > options.maxTokens) throw failure(`TRAE compaction produced ${used} output tokens, over the requested cap of ${options.maxTokens}; the summary was discarded, not truncated.`, 'UNSUPPORTED_OPTION');
+              if (!Number.isSafeInteger(used) || used < 0) throw failure(`TRAE did not report output tokens, so the ${label} output cap could not be verified; the output was discarded.`, 'UNSUPPORTED_OPTION');
+              if (used > options.maxTokens) throw failure(`TRAE ${label} produced ${used} output tokens, over the requested cap of ${options.maxTokens}; the output was discarded, not truncated.`, 'UNSUPPORTED_OPTION');
             }
             // A resumed ACP prompt can report totals spanning several DSH steps, so it
             // cannot serve as the latest step's context-meter sample.
             const { inputTokens, outputTokens } = event.result.usage ?? {};
-            if (!resumed && [inputTokens, outputTokens].every(count => Number.isSafeInteger(count) && count >= 0)) {
+            if (!resumed && run.promptCount === 1 && [inputTokens, outputTokens].every(count => Number.isSafeInteger(count) && count >= 0)) {
               yield { type: 'usage', usage: { inputTokens, outputTokens } };
+            }
+            // A consumer can pause at block-end/usage while EOF, abort or reload closes this run.
+            signal.throwIfAborted();
+            if (run.closed && ['AUTH_CHANGED', 'REGISTRATION_DISPOSED'].includes(run.closeError?.code)) throw run.closeError;
+            if (reason === 'end_turn' && options.sessionId && !auxiliaryPurpose(options.purpose) && liveRun(run)) {
+              run.lastBlocks = structuredClone(blocks); run.replayState = undefined; run.parked = false;
+              this.runs.delete(key);
+              while (this.sessions.size >= this.options.maxParkedRuns) this.sessions.values().next().value.close();
+              this.sessions.set(key, run);
+              run.idleTimer = setTimeout(() => run.close(), this.options.parkedTimeoutMs);
+              run.idleTimer.unref?.(); retained = true;
             }
             yield { type: 'finish', reason: { kind: reason === 'max_tokens' ? 'max-tokens' : 'stop' } }; return;
           }
         }
       } catch (error) {
-        const reported = signal?.aborted && !options.signal?.aborted
-          ? failure('TRAE active stream timed out.', 'TIMEOUT') : error;
+        // A later deadline must not overwrite an earlier EOF, authorization change or disposal.
+        const reported = run?.closeError ?? (signal?.aborted && !options.signal?.aborted
+          ? failure('TRAE active stream timed out.', 'TIMEOUT') : error);
         if (run?.replayState && this.runs.get(key) === run) this.rememberLost(key, reported);
         run?.close(reported);
         yield safeFinish(reported, options.signal);
       } finally {
         if (abort) signal.removeEventListener('abort', abort);
-        if (!parked) run?.close();
+        if (!parked && !retained) run?.close();
         if (acquired) this.busy.delete(key);
       }
     }

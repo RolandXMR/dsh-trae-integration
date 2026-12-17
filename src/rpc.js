@@ -6,7 +6,15 @@ const MESSAGES = {
   INVALID_RESPONSE: 'Invalid JSON-RPC message.',
   TIMEOUT: 'JSON-RPC request timed out.',
   ABORTED: 'JSON-RPC request was aborted.',
+  STREAM_CLOSED: 'JSON-RPC stream closed.',
+  AUTH_CHANGED: 'TRAE authorization changed.',
+  REGISTRATION_DISPOSED: 'TRAE integration was unloaded or reloaded.',
 };
+const CLOSE_ORIGINS = new Set([
+  'local-close', 'input-end', 'input-close', 'input-error', 'output-error',
+  'output-close', 'output-finish', 'write-error', 'protocol-error',
+  'credential-update', 'auth-flow-start', 'auth-flow-end', 'adapter-dispose',
+]);
 
 function failure(code = 'TRANSPORT') {
   const error = new Error(MESSAGES[code] ?? MESSAGES.TRANSPORT);
@@ -32,6 +40,7 @@ function validParams(params) {
 /** Bounded JSON-RPC 2.0 peer over newline-delimited UTF-8 streams.
  * The peer owns the supplied streams and destroys them when closed.
  * Handlers receive (method, params), with the request ID as a third argument.
+ * onClose receives a sanitized closeReason once, synchronously after cleanup, even during construction.
  */
 export class JsonRpcPeer {
   constructor({
@@ -39,11 +48,13 @@ export class JsonRpcPeer {
     output,
     onRequest,
     onNotification,
+    onClose,
     maxFrameBytes = 8 * 1024 * 1024,
     timeoutMs = 30_000,
     maxPendingRequests = 128,
     maxQueuedFrames = 128,
     maxOutboundBytes = 8 * 1024 * 1024,
+    allowMissingJsonrpc = false,
   } = {}) {
     if (!input?.on || !output?.on || typeof output.write !== 'function') {
       throw new TypeError('input and output must be Node.js streams.');
@@ -54,16 +65,22 @@ export class JsonRpcPeer {
     if (onNotification !== undefined && typeof onNotification !== 'function') {
       throw new TypeError('onNotification must be a function.');
     }
+    if (onClose !== undefined && typeof onClose !== 'function') {
+      throw new TypeError('onClose must be a function.');
+    }
     this.input = input;
     this.output = output;
     this.onRequest = onRequest;
     this.onNotification = onNotification;
+    this.onClose = onClose;
+    this.allowMissingJsonrpc = allowMissingJsonrpc === true;
     this.maxFrameBytes = positiveInteger(maxFrameBytes, 'maxFrameBytes');
     this.timeoutMs = positiveInteger(timeoutMs, 'timeoutMs');
     this.maxPendingRequests = positiveInteger(maxPendingRequests, 'maxPendingRequests');
     this.maxQueuedFrames = positiveInteger(maxQueuedFrames, 'maxQueuedFrames');
     this.maxOutboundBytes = positiveInteger(maxOutboundBytes, 'maxOutboundBytes');
     this.closed = false;
+    this.closeReason = undefined;
     this.nextId = 1;
     this.pending = new Map();
     this.incoming = new Set();
@@ -75,19 +92,20 @@ export class JsonRpcPeer {
     this.decoder = new TextDecoder('utf-8', { fatal: true });
     this.listeners = [];
     this.listen(input, 'data', (chunk) => this.receive(chunk));
-    this.listen(input, 'end', () => this.close());
-    this.listen(input, 'close', () => this.close());
-    this.listen(input, 'error', () => this.close());
-    this.listen(output, 'error', () => this.close());
-    this.listen(output, 'close', () => this.close());
-    this.listen(output, 'finish', () => this.close());
+    this.listen(input, 'end', () => this.close(undefined, 'input-end'));
+    this.listen(input, 'close', () => this.close(undefined, 'input-close'));
+    this.listen(input, 'error', () => this.close(undefined, 'input-error'));
+    this.listen(output, 'error', () => this.close(undefined, 'output-error'));
+    this.listen(output, 'close', () => this.close(undefined, 'output-close'));
+    this.listen(output, 'finish', () => this.close(undefined, 'output-finish'));
     this.listen(output, 'drain', () => {
       this.blocked = false;
       this.flush();
     });
-    if (input.destroyed || input.readableEnded || output.destroyed || output.writableEnded) {
-      this.close();
-    }
+    if (input.readableEnded) this.close(undefined, 'input-end');
+    else if (input.destroyed) this.close(undefined, 'input-close');
+    else if (output.writableEnded) this.close(undefined, 'output-finish');
+    else if (output.destroyed) this.close(undefined, 'output-close');
   }
 
   listen(stream, event, handler) {
@@ -186,7 +204,7 @@ export class JsonRpcPeer {
         this.blocked = !this.output.write(bytes);
       }
     } catch {
-      this.close();
+      this.close(undefined, 'write-error');
     }
   }
 
@@ -234,7 +252,8 @@ export class JsonRpcPeer {
   }
 
   dispatch(message) {
-    if (!message || Array.isArray(message) || typeof message !== 'object' || message.jsonrpc !== '2.0') {
+    if (!message || Array.isArray(message) || typeof message !== 'object'
+        || (message.jsonrpc !== '2.0' && !(this.allowMissingJsonrpc && !Object.hasOwn(message, 'jsonrpc')))) {
       throw failure('INVALID_RESPONSE');
     }
     const hasId = Object.hasOwn(message, 'id');
@@ -310,11 +329,20 @@ export class JsonRpcPeer {
     }).catch(() => this.close()).finally(() => this.incoming.delete(id));
   }
 
-  close(reason) {
+  close(reason, origin) {
     if (this.closed) return;
     this.closed = true;
     const code = reason && Object.hasOwn(MESSAGES, reason.code) ? reason.code : 'TRANSPORT';
-    for (const pending of [...this.pending.values()]) pending.settle(failure(code));
+    const source = origin ?? reason?.origin;
+    this.closeReason = failure(code);
+    this.closeReason.origin = CLOSE_ORIGINS.has(source) ? source
+      : code === 'INVALID_RESPONSE' ? 'protocol-error' : 'local-close';
+    if (Number.isSafeInteger(reason?.rpcCode)) this.closeReason.rpcCode = reason.rpcCode;
+    if (typeof reason?.rpcReason === 'string' && /^[a-z_]{1,64}$/u.test(reason.rpcReason)) this.closeReason.rpcReason = reason.rpcReason;
+    if (typeof reason?.contextOverflow === 'boolean') this.closeReason.contextOverflow = reason.contextOverflow;
+    for (const pending of [...this.pending.values()]) {
+      pending.settle(Object.assign(failure(code), this.closeReason));
+    }
     this.frame = Buffer.alloc(0);
     this.frameBytes = 0;
     this.queue = [];
@@ -337,6 +365,10 @@ export class JsonRpcPeer {
       }
     }
     this.listeners = [];
-    for (const stream of new Set([this.input, this.output])) stream.destroy?.();
+    for (const stream of new Set([this.input, this.output])) {
+      try { stream.destroy?.(); } catch { /* Closing must still notify the owner. */ }
+    }
+    // Notify after cleanup; reentrant closes and failed owner callbacks cannot reopen the peer.
+    try { Promise.resolve(this.onClose?.(this.closeReason)).catch(() => {}); } catch { /* Owner failure is isolated. */ }
   }
 }

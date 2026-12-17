@@ -28,6 +28,12 @@ function parseUiModel(value) {
     if (!Number.isFinite(value.loadPercent) || value.loadPercent < 0 || value.loadPercent > 1_000_000) throw new TypeError('Invalid TRAE model load.');
     model.loadPercent = value.loadPercent;
   }
+  if (value.dailyQuota !== undefined) {
+    const quota = value.dailyQuota;
+    if (!quota || !Number.isFinite(quota.remaining) || !Number.isFinite(quota.limit)
+        || quota.remaining < 0 || quota.limit <= 0 || quota.remaining > quota.limit) throw new TypeError('Invalid TRAE daily quota.');
+    model.dailyQuota = { remaining: quota.remaining, limit: quota.limit };
+  }
   if (value.reasoningEfforts !== undefined) {
     if (model.reasoningInspection !== 'inspected' || !Array.isArray(value.reasoningEfforts) || value.reasoningEfforts.length > 16
         || value.reasoningEfforts.some(effort => !text(effort, 64))
@@ -46,6 +52,21 @@ function parseUiStatus(value) {
       || !['idle', 'pending', 'authorized', 'cancelled', 'failed'].includes(value.state)
       || !Number.isSafeInteger(value.modelCount) || value.modelCount < 0 || value.modelCount > 256) throw new TypeError('Invalid TRAE account status.');
   const status = { cliAvailable: value.cliAvailable, configured: value.configured, state: value.state, modelCount: value.modelCount };
+  if (value.account !== undefined) {
+    if (typeof value.account !== 'string' || !value.account || value.account.length > 256 || /[\r\n\0]/u.test(value.account)) throw new TypeError('Invalid TRAE account label.');
+    status.account = value.account;
+  }
+  if (value.quotaUnavailable !== undefined) {
+    if (typeof value.quotaUnavailable !== 'boolean') throw new TypeError('Invalid TRAE quota status.');
+    status.quotaUnavailable = value.quotaUnavailable;
+  }
+  if (value.quota !== undefined) {
+    const quota = value.quota;
+    if (!quota || !Number.isFinite(quota.remaining) || !Number.isFinite(quota.limit)
+        || quota.remaining < 0 || quota.limit <= 0 || quota.remaining > quota.limit
+        || (quota.reset !== undefined && (!Number.isSafeInteger(quota.reset) || quota.reset <= 0))) throw new TypeError('Invalid TRAE total quota.');
+    status.quota = { remaining: quota.remaining, limit: quota.limit, ...(quota.reset !== undefined ? { reset: quota.reset } : {}) };
+  }
   // Legacy count-only replies remain readable; a supplied roster must be complete and consistent.
   if (value.models !== undefined) {
     if (!Array.isArray(value.models) || value.models.length > 256 || value.models.length !== value.modelCount) throw new TypeError('Invalid TRAE model roster.');
@@ -73,7 +94,7 @@ const attemptCodec = { mode: 'strict', typeSymbol: 'TraeUiAttemptId', create: ()
 const statusCodec = { mode: 'strict', typeSymbol: 'TraeUiStatus', create: () => ({ parse: parseUiStatus }), encode: parseUiStatus, decode: parseUiStatus };
 const UI_REMOTE = {
   package: 'dsh-trae-integration',
-  descriptors: ['status', 'start', 'cancel', 'refresh'].map(method => ({
+  descriptors: ['status', 'start', 'cancel', 'refresh', 'signOut'].map(method => ({
     id: `dsh-trae-integration#${REMOTE_NAMESPACE}/${method}`,
     service: REMOTE_NAMESPACE, namespace: REMOTE_NAMESPACE, method,
     invocation: { kind: 'direct' },
@@ -115,12 +136,13 @@ class TraeUiRemoteService extends TypertRemoteService {
   start() { return this.callBrowser('start'); }
   cancel(attemptId) { return this.callBrowser('cancel', { attemptId }); }
   refresh() { return this.callBrowser('refresh'); }
+  signOut() { return this.callBrowser('signOut'); }
 }
 
 // Standard Remote decorators expose an initializer contract in installed DSH.
 // Invoke that public API in native JS; do not forge its private marker property.
 const remoteInitializers = [];
-for (const name of ['status', 'start', 'cancel', 'refresh']) {
+for (const name of ['status', 'start', 'cancel', 'refresh', 'signOut']) {
   Remote(TraeUiRemoteService.prototype[name], {
     kind: 'method', name, static: false, private: false,
     addInitializer(initialize) { remoteInitializers.push(initialize); },

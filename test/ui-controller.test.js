@@ -97,3 +97,94 @@ test('controller disposal cancels owned browser flow', async () => {
   const f = fixture(); await f.controller.call('start'); f.controller.dispose(); assert.equal(f.request.signal.aborted, true); assert.equal(f.cancelled, true);
   f.finish({ status: 'cancelled' });
 });
+
+test('account status caches quota, refreshes explicitly and shares it with Max rows', async () => {
+  const options = resolveOptions(); let reads = 0;
+  const grant = { kind: 'grant', payload: { version: 1, mode: 'cn-enterprise-browser', configuredCliPath: options.cliPath,
+    cliPath: '/fixture/cli', cliHome: options.cliHome, loginBaseURL: '' } };
+  const adapter = { epoch: 0, catalog: [{ id: 'model', name: 'Model' }, { id: 'model@max', name: 'Model Max' },
+    { id: 'other', name: 'Other' }], async discover() {} };
+  const controller = createUiController({ options, adapter, credentials: { async readRecord() { return grant; } }, authorization: {},
+    findExecutable: async () => '/fixture/cli', readInfo: async () => { reads++; return { account: 'fixture@example.com',
+      quota: { remaining: 10, limit: 100, reset: 1_800_000_000 }, models: [{ id: 'model', dailyQuota: { remaining: 74.16666, limit: 80 } }] }; } });
+  const status = await controller.call('status');
+  assert.equal(status.account, 'fixture@example.com');
+  assert.deepEqual(status.quota, { remaining: 10, limit: 100, reset: 1_800_000_000 });
+  assert.deepEqual(status.models[0].dailyQuota, { remaining: 74.16666, limit: 80 });
+  assert.deepEqual(status.models[1].dailyQuota, status.models[0].dailyQuota);
+  assert.equal(status.models[2].dailyQuota, undefined);
+  await controller.call('status'); assert.equal(reads, 1);
+  await controller.call('refresh'); assert.equal(reads, 2);
+  controller.dispose();
+});
+
+test('account probe failures retain model context and report unavailable quota', async () => {
+  const options = resolveOptions();
+  const controller = createUiController({ options, adapter: { catalog: [{ id: 'm', name: 'M', contextWindow: 200000 }] },
+    credentials: { async readRecord() { return { kind: 'grant', payload: { version: 1, mode: 'cn-enterprise-browser',
+      configuredCliPath: options.cliPath, cliPath: '/fixture/cli', cliHome: options.cliHome, loginBaseURL: '' } }; } }, authorization: {},
+    findExecutable: async () => '/fixture/cli', readInfo: async () => { throw new Error('SECRET'); } });
+  const status = await controller.call('status');
+  assert.equal(status.quotaUnavailable, true); assert.equal(status.models[0].contextWindow, 200000);
+  assert.doesNotMatch(JSON.stringify(status), /SECRET/u); controller.dispose();
+});
+
+test('account replacement during a quota read discards the previous account and quota', async () => {
+  const options = resolveOptions(); let finish; let granted = true;
+  const grant = { kind: 'grant', payload: { version: 1, mode: 'cn-enterprise-browser', configuredCliPath: options.cliPath,
+    cliPath: '/fixture/cli', cliHome: options.cliHome, loginBaseURL: '' } };
+  const adapter = { epoch: 0, catalog: [{ id: 'm', name: 'M' }] };
+  const controller = createUiController({ options, adapter, authorization: {}, findExecutable: async () => '/fixture/cli',
+    credentials: { async readRecord() { return granted ? grant : undefined; } },
+    readInfo: () => new Promise(resolve => { finish = resolve; }) });
+  const pending = controller.call('status'); await tick(); granted = false; adapter.epoch++;
+  finish({ account: 'old@example.com', models: [{ id: 'm', dailyQuota: { remaining: 1, limit: 80 } }] });
+  const status = await pending; assert.equal(status.account, undefined); assert.deepEqual(status.models, []);
+  assert.equal(status.configured, false); assert.equal(status.state, 'idle'); controller.dispose();
+});
+
+test('a valid replacement grant during discovery cannot publish the prior catalog', async () => {
+  const options = resolveOptions();
+  let grant = { kind: 'grant', payload: { version: 1, mode: 'cn-enterprise-browser', configuredCliPath: options.cliPath,
+    cliPath: '/fixture/old', cliHome: options.cliHome, loginBaseURL: '' } };
+  const adapter = { catalog: [], async listModels() {
+    this.catalog = [{ id: 'old', name: 'Old model' }];
+    grant = { ...grant, payload: { ...grant.payload, cliPath: '/fixture/new' } };
+  } };
+  const controller = createUiController({ options, adapter, authorization: {},
+    credentials: { async readRecord() { return grant; } }, findExecutable: async () => '/fixture/old',
+    readInfo: async () => { throw new Error('The old account must not be queried'); } });
+  const status = await controller.call('status');
+  assert.equal(status.configured, true); assert.equal(status.account, undefined); assert.deepEqual(status.models, []);
+  controller.dispose();
+});
+
+test('sign-out retires the grant, drops the cached account and removes the CLI login', async () => {
+  const options = resolveOptions();
+  let record = { kind: 'grant', payload: { version: 1, mode: 'cn-enterprise-browser', configuredCliPath: options.cliPath, cliPath: '/fixture/cli', cliHome: options.cliHome, loginBaseURL: '' } };
+  let logouts = 0;
+  const controller = createUiController({ options, key: 'fixture/account', adapter: { epoch: 0, catalog: [{ id: 'm', name: 'M' }] }, authorization: {},
+    credentials: { async readRecord() { return record; }, async modifyRecord(key, mutate) { assert.equal(key, 'fixture/account'); record = await mutate(record); } },
+    findExecutable: async () => '/fixture/cli', readInfo: async () => ({ account: 'fixture@example.com', quota: { remaining: 1, limit: 2 } }),
+    logout: async (file, given) => { logouts++; assert.equal(file, '/fixture/cli'); assert.equal(given, options); } });
+  assert.equal((await controller.call('status')).account, 'fixture@example.com');
+  const status = await controller.call('signOut');
+  assert.equal(status.configured, false); assert.equal(status.state, 'idle'); assert.equal(status.account, undefined); assert.equal(status.quota, undefined);
+  assert.deepEqual(status.models, []); assert.equal(status.error, undefined); assert.equal(logouts, 1);
+  assert.deepEqual(record, { kind: 'grant', payload: { version: 1, mode: 'reauth-required' } });
+  controller.dispose();
+});
+
+test('sign-out still retires the grant when the CLI logout fails or the CLI is missing', async () => {
+  const options = resolveOptions();
+  let record = { kind: 'grant', payload: { version: 1, mode: 'cn-enterprise-browser', configuredCliPath: options.cliPath, cliPath: '/fixture/cli', cliHome: options.cliHome, loginBaseURL: '' } };
+  const credentials = { async readRecord() { return record; }, async modifyRecord(_key, mutate) { record = await mutate(record); } };
+  const failed = createUiController({ options, adapter: { catalog: [] }, authorization: {}, credentials, findExecutable: async () => '/fixture/cli',
+    logout: async () => { throw Object.assign(new Error('SECRET'), { code: 'AUTH' }); } });
+  const status = await failed.call('signOut');
+  assert.equal(status.configured, false); assert.match(status.error, /could not clear its saved login/u); assert.equal(JSON.stringify(status).includes('SECRET'), false);
+  const missing = createUiController({ options, adapter: { catalog: [] }, authorization: {}, credentials,
+    findExecutable: async () => { throw Object.assign(new Error('missing'), { code: 'MISSING_CREDENTIAL' }); }, logout: async () => { assert.fail('must not run'); } });
+  const withoutCli = await missing.call('signOut');
+  assert.equal(withoutCli.configured, false); assert.equal(withoutCli.cliAvailable, false); assert.equal(withoutCli.error, undefined);
+});

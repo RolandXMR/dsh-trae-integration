@@ -7,6 +7,7 @@ import { installUiRemote } from './ui-remote.js';
 import { createBoundedAuxiliaryStream } from './auxiliary.js';
 import { createUiController } from './ui-controller.js';
 import { DEFAULTS, OWNER, PROVIDER, resolveOptions } from './options.js';
+import { failure } from './process.js';
 
 export const name = OWNER;
 export const inject = ['llm', 'credentials', 'authorization', 'typert'];
@@ -51,7 +52,7 @@ export function apply(ctx, config) {
   }]);
   ctx.on('credentials/record-updated', changed => {
     if (changed !== key) return;
-    adapter.invalidate(); ctx.emit('llm/models-updated', PROVIDER);
+    adapter.invalidate(failure('TRAE authorization record changed.', 'AUTH_CHANGED', { origin: 'credential-update' })); ctx.emit('llm/models-updated', PROVIDER);
   });
   ctx.inject(['connection'], uiCtx => {
     const controller = createUiController({ authorization: ctx.authorization, credentials: ctx.credentials, key, options, adapter });
@@ -63,12 +64,12 @@ export function apply(ctx, config) {
     label: 'TRAE',
     methods: [{ id: 'browser', label: 'Sign in with TRAE in your browser' }],
     async run(session) {
-      signingIn++; adapter.invalidate(); ctx.emit('llm/models-updated', PROVIDER);
+      signingIn++; adapter.invalidate(failure('TRAE sign-in started.', 'AUTH_CHANGED', { origin: 'auth-flow-start' })); ctx.emit('llm/models-updated', PROVIDER);
       try {
         // Retire the old grant before CLI sign-in can replace its account.
         await reauthorizeBrowser(options, session, ctx.credentials, key);
       }
-      finally { signingIn--; adapter.invalidate(); ctx.emit('llm/models-updated', PROVIDER); }
+      finally { signingIn--; adapter.invalidate(failure('TRAE sign-in finished.', 'AUTH_CHANGED', { origin: 'auth-flow-end' })); ctx.emit('llm/models-updated', PROVIDER); }
     },
   });
 }

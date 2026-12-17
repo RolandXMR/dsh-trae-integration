@@ -12,7 +12,7 @@ export const DEFAULTS = Object.freeze({
   auxiliaryModel: '',
   requestTimeoutMs: 30_000,
   loginTimeoutMs: 300_000,
-  streamTimeoutMs: 300_000,
+  streamTimeoutMs: 600_000, // Per active generation step, including any time the model queues before its first token.
   parkedTimeoutMs: 660_000, // DSH job_output can wait 600 s, plus time to log and deliver the result.
   modelCacheMs: 60_000,
   maxFrameBytes: 8 * 1024 * 1024,
