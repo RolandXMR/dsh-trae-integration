@@ -178,6 +178,12 @@ export function projectModelDetails(models) {
     if (typeof model.supportsMaxMode === 'boolean') item.supportsMaxMode = model.supportsMaxMode;
     // Native load is pressure, not utilization: live values can exceed 100%.
     if (Number.isFinite(model.loadPercent) && model.loadPercent >= 0 && model.loadPercent <= 1_000_000) item.loadPercent = model.loadPercent;
+    const modalities = Array.isArray(model.inputModalities) && model.inputModalities.length > 0
+      && model.inputModalities.length <= 8
+      && model.inputModalities.every(value => value === 'text' || value === 'image') ? model.inputModalities : undefined;
+    const supportsImages = typeof model.supportsImages === 'boolean' ? model.supportsImages
+      : modalities ? modalities.includes('image') : undefined;
+    if (supportsImages !== undefined) item.supportsImages = supportsImages;
     if (model.reasoningInspection === 'inspected' && Array.isArray(model.reasoningEfforts)
         && model.reasoningEfforts.length <= 16 && model.reasoningEfforts.every(effort => boundedString(effort, 64))
         && new Set(model.reasoningEfforts).size === model.reasoningEfforts.length) {
@@ -201,7 +207,9 @@ export function modelRoster(session) {
     const meta = item?._meta?.trae;
     return { id: item?.value, name: item?.name, description: item?.description,
       contextWindow: meta?.contextWindow, maxContextWindow: meta?.maxContextWindow,
-      supportsMaxMode: meta?.supportsMaxMode, loadPercent: meta?.load?.percent };
+      supportsMaxMode: meta?.supportsMaxMode, loadPercent: meta?.load?.percent,
+      inputModalities: meta?.inputModalities ?? meta?.input_modalities ?? item?.inputModalities ?? item?.input_modalities,
+      supportsImages: meta?.supportsImages ?? meta?.supports_images ?? item?.supportsImages };
   }));
   return { models, configId: boundedString(config?.id, 256) ? config.id : undefined,
     currentModel: config?.currentValue ?? session?.models?.currentModelId };

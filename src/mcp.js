@@ -3,6 +3,7 @@ import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { failure } from './process.js';
 import { VERSION } from './options.js';
+import { acpImageContent, offloadedImageText, validateImageBlock } from './images.js';
 
 function toolSnapshot(tools) {
   const snapshot = structuredClone(tools ?? []);
@@ -137,7 +138,7 @@ export class ToolBridge {
     if (!item) throw failure('TRAE tool call disappeared before it could be recorded.', 'INVALID_RESPONSE');
     item.emitted = true;
   }
-  deliver(results, { tools = this.tools, context, validateOnly = false } = {}) {
+  deliver(results, { tools = this.tools, context, validateOnly = false, images, contextImages = [] } = {}) {
     if (this.closed) throw failure('DSH tool bridge already closed.', 'STREAM_CLOSED');
     const expected = [...this.pending].filter(([, item]) => item.emitted);
     if (!expected.length) throw failure('No parked DSH tool calls to resume.', 'INVALID_REPLAY_STATE');
@@ -158,11 +159,25 @@ export class ToolBridge {
       if (!Array.isArray(result.content ?? [])) throw failure('Invalid DSH tool result content.', 'UNSUPPORTED_CONTENT');
       const content = (result.content ?? []).map(block => {
         if (block?.type === 'text' && typeof block.text === 'string') return { type: 'text', text: block.text };
-        throw failure('TRAE bridge currently accepts text tool results only.', 'UNSUPPORTED_CONTENT');
+        if (block?.type === 'image') {
+          validateImageBlock(block);
+          if (block.offloaded === true) return { type: 'text', text: offloadedImageText(block.attachment) };
+          const version = images?.get(block.attachment.attachmentId);
+          if (!version) throw failure('TRAE bridge could not resolve an image tool result.', 'UNSUPPORTED_CONTENT');
+          return acpImageContent(version);
+        }
+        throw failure('TRAE bridge accepts text and image tool results only.', 'UNSUPPORTED_CONTENT');
       });
       return { id, pending, result: { content, ...(result.isError ? { isError: true } : {}) } };
     });
     if (context !== undefined) replies[0].result.content.push({ type: 'text', text: continuationText(context) });
+    if (contextImages.length) {
+      if (!Array.isArray(contextImages) || contextImages.length > 128
+          || contextImages.some(item => !item || item.type !== 'image' || typeof item.data !== 'string' || typeof item.mimeType !== 'string')) {
+        throw failure('TRAE continuation contains invalid image content.', 'UNSUPPORTED_CONTENT');
+      }
+      replies[0].result.content.push(...contextImages);
+    }
     if (replies.some(reply => Buffer.byteLength(JSON.stringify(reply.result)) > this.maxFrameBytes)
       || Buffer.byteLength(JSON.stringify(revised)) > this.maxFrameBytes) {
       throw failure('DSH continuation exceeded the MCP response buffer limit.', 'INVALID_REQUEST');

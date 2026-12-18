@@ -169,3 +169,20 @@ test('all tool results validate before any is released', async t => {
   assert.equal(f.bridge.pending.size, 1);
   f.bridge.deliver([{ toolCallId: f.calls[0].id, content: [] }]); await pending;
 });
+test('image tool results and continuation context images become MCP image content', async t => {
+  const f = await fixture(t);
+  const pending = f.request('tools/call', { name: 'read', arguments: {} });
+  for (let i = 0; i < 50 && !f.calls.length; i++) await tick();
+  const call = f.calls[0]; f.bridge.markEmitted(call.id);
+  const ref = { attachmentId: 'sha256:img', mediaType: 'image/png', bytes: 3, width: 2, height: 2, name: 'pic.png' };
+  const version = { data: Uint8Array.from([1, 2, 3]), mediaType: 'image/png', width: 2, height: 2, bytes: 3 };
+  const result = { role: 'tool', toolCallId: call.id, content: [{ type: 'text', text: 'result' }, { type: 'image', attachment: ref }] };
+  const context = { protocol: 'dsh-trae-continuation/v1', context: [] };
+  f.bridge.deliver([result], { images: new Map([[ref.attachmentId, version]]), context, contextImages: [{ type: 'image', data: 'BAUG', mimeType: 'image/jpeg' }] });
+  const response = await (await pending).json();
+  assert.equal(response.result.content.length, 4);
+  assert.deepEqual(response.result.content[0], { type: 'text', text: 'result' });
+  assert.deepEqual(response.result.content[1], { type: 'image', data: 'AQID', mimeType: 'image/png' });
+  assert.match(response.result.content[2].text, /^\[dsh-trae-continuation\/v1\]/u);
+  assert.deepEqual(response.result.content[3], { type: 'image', data: 'BAUG', mimeType: 'image/jpeg' });
+});

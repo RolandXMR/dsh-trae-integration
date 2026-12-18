@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "TRAE",
-    "description": "Connect a CLI-enabled TRAE CN enterprise account using browser sign-in. Account-assigned models appear in DSH's normal selector with an ACP agent bridge badge. The official TRAE CLI owns authentication and token refresh; no API key, PAT or Desktop credential import is used. Requires TRAE CLI 2.0 and enterprise CLI entitlement. Text-only ACP bridge with DSH tool round-trips, per-model reasoning effort and native MAX-context models."
+    "description": "Connect a CLI-enabled TRAE CN enterprise account using browser sign-in. Account-assigned models appear in DSH's normal selector with an ACP agent bridge badge. The official TRAE CLI owns authentication and token refresh; no API key, PAT or Desktop credential import is used. Requires TRAE CLI 2.0 and enterprise CLI entitlement. ACP bridge with DSH tool round-trips, image input for image-capable models, per-model reasoning effort and native MAX-context models."
   },
   "config": {
     "cliPath": "TRAE CLI executable (traecli or an absolute path)",

@@ -24,6 +24,10 @@ function parseUiModel(value) {
     if (typeof value.supportsMaxMode !== 'boolean') throw new TypeError('Invalid TRAE MAX mode capability.');
     model.supportsMaxMode = value.supportsMaxMode;
   }
+  if (value.supportsImages !== undefined) {
+    if (typeof value.supportsImages !== 'boolean') throw new TypeError('Invalid TRAE image input capability.');
+    model.supportsImages = value.supportsImages;
+  }
   if (value.loadPercent !== undefined) {
     if (!Number.isFinite(value.loadPercent) || value.loadPercent < 0 || value.loadPercent > 1_000_000) throw new TypeError('Invalid TRAE model load.');
     model.loadPercent = value.loadPercent;

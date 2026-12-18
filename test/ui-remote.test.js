@@ -98,7 +98,11 @@ async function installedRegression(root) {
     vm.runInNewContext(fs.readFileSync(path.join(root, 'client.js'), 'utf8'), {
       window: { __ModuleLoader__: { load(value) { definition = value; } } }, URL,
     });
-    const panelPlugin = definition.factory(name => { assert.equal(name, 'react'); return { createElement() {} }; });
+    const panelPlugin = definition.factory(name => {
+      if (name === 'react') return { createElement() {} };
+      assert.equal(name, 'react-dom');
+      return { createPortal() {} };
+    });
     await client.plugin(ctx => {
       new class extends Service { constructor(ctx) { super(ctx, 'slots'); } inject(_slot, callback) { callback(); } register() { return () => {}; } }(ctx);
       new class extends Service { constructor(ctx) { super(ctx, 'locale'); } register() { return () => {}; } bind() { return key => key; } }(ctx);

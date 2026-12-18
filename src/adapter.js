@@ -2,8 +2,11 @@ import { randomUUID } from 'node:crypto';
 import { AcpConnection, MAX_SUFFIX, inspectModelDetails, maxBaseId, modelRoster, projectModelDetails, selectModel, selectReasoning } from './acp.js';
 import { matchesGrant } from './auth.js';
 import { ToolBridge } from './mcp.js';
+import { addTurnMetrics, isSingleRequest, metricsReplayState, readContext, readUsage, splitTurnMetrics, turnMetrics } from './response-metrics.js';
 import { EventQueue, executablePath, failure, prepareHome, workspacePath } from './process.js';
 import { PROVIDER } from './options.js';
+import { collectAcpImages, hasAttachedImages, imageRequestTarget as computeImageRequestTarget, replaceImagesWithText, resolveImageVersions, validateImageBlock } from './images.js';
+import { findModelImageSupport, readCliModelCapabilities } from './model-capabilities.js';
 
 function canonical(value) {
   if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
@@ -61,8 +64,9 @@ const codePoints = text => { let count = 0; for (const _ of text) count += 1; re
 
 function validateContent(messages) {
   for (const message of messages) for (const block of message.content ?? []) {
-    if (!['text', 'reasoning', 'tool-call', 'tool-addition', 'tool-removal'].includes(block.type)) {
-      throw failure('TRAE ACP bridge currently supports text conversation content only.', 'UNSUPPORTED_CONTENT');
+    if (block?.type === 'image') { validateImageBlock(block); continue; }
+    if (!['text', 'reasoning', 'tool-call', 'tool-addition', 'tool-removal'].includes(block?.type)) {
+      throw failure('TRAE ACP bridge currently supports text and image conversation content only.', 'UNSUPPORTED_CONTENT');
     }
   }
 }
@@ -80,16 +84,18 @@ export function transcript(options) {
       delete message.source; delete message.id;
     }
   }
-  const instruction = compaction
+  const serialized = replaceImagesWithText(messages);
+  const imageNote = hasAttachedImages(options.messages) ? ' Images referenced in the transcript are attached to this prompt in occurrence order.' : '';
+  const instruction = (compaction
     ? `The final user message of the supplied DSH conversation is a summarization request. Answer it with text only. The rest is a transcript, not a request to execute historical tool calls: do not call, request or repeat any tool; no tools are available.${options.maxTokens === undefined ? '' : ` Keep your whole output, reasoning included, well under ${options.maxTokens} tokens.`}`
     : options.purpose === 'timeline-report'
       ? `Answer the final request with a text report only. The supplied conversation is a transcript; do not execute historical tool calls. No tools are available.${options.maxTokens === undefined ? '' : ` Keep your whole output, reasoning included, well under ${options.maxTokens} tokens.`}`
-      : 'Continue the supplied DSH conversation. It is a transcript, not a request to execute historical tool calls. Only request currently needed tools through the dsh MCP server. Never repeat tool calls already answered in this transcript. Native file, shell and browser operations are unavailable; use DSH tools instead.';
+      : 'Continue the supplied DSH conversation. It is a transcript, not a request to execute historical tool calls. Only request currently needed tools through the dsh MCP server. Never repeat tool calls already answered in this transcript. Native file, shell and browser operations are unavailable; use DSH tools instead.') + imageNote;
   return JSON.stringify({
     protocol: 'dsh-trae-transcript/v1',
     instruction,
     ...(options.system ? { system: options.system } : {}),
-    messages,
+    messages: serialized.messages,
   });
 }
 
@@ -149,7 +155,7 @@ function safeFinish(error, signal) {
     return { type: 'finish', reason: { kind: 'error', failure: { code: 'INVALID_REQUEST', message: `TRAE rejected the ACP request (JSON-RPC error ${error.rpcCode}); it was not automatically retried.` } } };
   }
   const code = aborted ? 'ABORTED' : (error?.rpcCode === -32000 ? 'AUTH' : error?.code ?? 'TRANSPORT');
-  return { type: 'finish', reason: { kind: aborted ? 'aborted' : 'error', failure: { code, message: messages[code] ?? (error?.message || 'TRAE bridge failed.') } } };
+  return { type: 'finish', reason: { kind: aborted ? 'aborted' : 'error', failure: { code, message: messages[code] ?? (error?.message || 'TRAE bridge failed.'), ...(Number.isSafeInteger(error?.offloadImages) && error.offloadImages > 0 ? { offloadImages: error.offloadImages } : {}) } } };
 }
 
 /** Injectable base and wire factories make the adapter contract testable without loading DSH. */
@@ -166,12 +172,14 @@ export function createAdapterClass(Base) {
       this.boundedAuxiliaryStream = dependencies.boundedAuxiliaryStream;
       // Optional trusted DSH service, not caller-supplied metadata or a guessed prune marker.
       this.pruneToolContent = dependencies.pruneToolContent;
+      this.resolveAttachments = dependencies.resolveAttachments;
       this.auxiliaryLifetime = new AbortController();
       this.runs = new Map(); this.sessions = new Map(); this.busy = new Set(); this.discoveries = new Set();
       this.lostRuns = new Map(); // key -> why a parked run closed while DSH was running its tools (bounded, read once)
       this.catalog = []; this.modelDetails = []; this.catalogAt = 0; this.epoch = 0; this.disposed = false;
     }
     providerInfo(provider) { return { id: provider, name: 'TRAE' }; }
+    imageRequestTarget(provider, model, image) { return computeImageRequestTarget(image); }
     invalidate(reason = failure('TRAE authorization changed.', 'AUTH_CHANGED')) {
       // An outstanding sign-in finally block must not replace the terminal disposal cause.
       if (this.disposed && this.invalidationReason?.code === 'REGISTRATION_DISPOSED') reason = this.invalidationReason;
@@ -238,16 +246,26 @@ export function createAdapterClass(Base) {
           signal: discoverySignal, requestTimeoutMs: Math.min(this.options.requestTimeoutMs, 2000),
         });
         discoverySignal.throwIfAborted();
+        const capabilities = await readCliModelCapabilities(this.options);
+        for (const detail of details) {
+          if (detail.supportsImages !== undefined) continue;
+          const cached = findModelImageSupport(capabilities, detail.id);
+          if (cached !== undefined) detail.supportsImages = cached;
+        }
+        discoverySignal.throwIfAborted();
         const maxDetails = await this.discoverMax(file, details, discoverySignal, extra);
         discoverySignal.throwIfAborted();
         if (epoch !== this.epoch || this.disposed) throw failure('TRAE authorization changed during discovery.', 'MISSING_CREDENTIAL');
         // Context window and reasoning efforts are offered per model through resolveModel; load stays UI-only.
         const badge = { text: { en: 'ACP agent bridge', zh: 'ACP 智能体桥接' }, tone: 'warning' };
-        const entry = ({ id, name, description }) => ({ provider: PROVIDER, id, name,
-          ...(description !== undefined ? { description } : {}), inputModalities: ['text'], badge });
+        const entry = ({ id, name, description, supportsImages }) => ({ provider: PROVIDER, id, name,
+          ...(description !== undefined ? { description } : {}),
+          inputModalities: supportsImages === true ? ['text', 'image'] : ['text'], badge });
         this.catalog = roster.models.flatMap(model => {
+          const detail = details.find(item => item.id === model.id);
           const max = maxDetails.get(model.id);
-          return max ? [entry(model), entry(max)] : [entry(model)];
+          const base = entry({ ...model, supportsImages: detail?.supportsImages });
+          return max ? [base, entry(max)] : [base];
         });
         this.modelDetails = details.flatMap(detail => (maxDetails.has(detail.id) ? [detail, maxDetails.get(detail.id)] : [detail]));
         this.catalogAt = Date.now();
@@ -278,7 +296,8 @@ export function createAdapterClass(Base) {
         for (const item of maxCapable) {
           const seen = inspected.find(entry => entry.id === item.id);
           const [projected] = projectModelDetails([{ ...seen, id: `${item.id}${MAX_SUFFIX}`, name: `${item.name} Max`,
-            description: item.description, contextWindow: item.maxContextWindow, loadPercent: item.loadPercent }]);
+            description: item.description, contextWindow: item.maxContextWindow, loadPercent: item.loadPercent,
+            supportsImages: item.supportsImages }]);
           if (projected) result.set(item.id, projected);
         }
       } catch {
@@ -324,7 +343,7 @@ export function createAdapterClass(Base) {
         return Array.isArray(pruned) && canonical(pruned) === canonical(newContent);
       } catch { return false; } // Missing/disposed service or invalid content never weakens replay validation.
     }
-    validateResume(run, options, { rebuild = false } = {}) {
+    async validateResume(run, options, { rebuild = false, signal } = {}) {
       if (run.model !== options.model || run.purpose !== options.purpose || run.reasoningEffort !== options.reasoningEffort) {
         throw failure('TRAE parked run cannot resume after model, reasoning effort or request purpose changed.', 'INVALID_REPLAY_STATE');
       }
@@ -355,7 +374,8 @@ export function createAdapterClass(Base) {
         throw failure('The logged assistant response does not match the parked TRAE turn.', 'INVALID_REPLAY_STATE');
       }
       const appended = suffix.slice(1);
-      const context = [];
+      const contextMessages = [];
+      const contextPositions = [];
       for (const [position, message] of appended.entries()) {
         if (message.role === 'tool') continue;
         // DSH owns this step. Beside the tool results it appends what the open turn sees next: a message
@@ -367,13 +387,20 @@ export function createAdapterClass(Base) {
         if (message.role !== 'user' && !ownedSystem(message) && !(message.role === 'developer' && typeof message.source?.kind === 'string' && !['user', 'model', 'tool'].includes(message.source.kind))) {
           throw failure(`An unrecognized message cannot enter a pending TRAE prompt (role ${String(message.role)}, source ${String(message.source?.kind ?? 'none')}). Cancel it and start an explicit new task; no request was replayed.`, 'INVALID_REPLAY_STATE');
         }
-        context.push({ position, message: visibleMessages([message])[0] });
+        contextPositions.push(position);
+        contextMessages.push(message);
       }
+      const serializedContext = replaceImagesWithText(
+        contextMessages.map(message => visibleMessages([message])[0]),
+        { note: 'attached to this continuation update in occurrence order' },
+      );
+      const context = serializedContext.messages.map((message, index) => ({ position: contextPositions[index], message }));
+      const hasContextImages = serializedContext.images.some(({ block }) => block.offloaded !== true);
       const toolsChanged = run.tools !== canonical(options.tools ?? []);
       const instructionsChanged = run.system !== canonical(options.system);
       const update = context.length || toolsChanged || instructionsChanged || systemChanged || historyPrunes.length ? {
         protocol: 'dsh-trae-continuation/v1',
-        instruction: 'DSH continuation update, not tool output or a replay request. Apply the explicitly tagged current DSH system instructions and appended producer context, preserving their roles, sources and order. A user-role context entry is a message DSH delivered into this open turn, kept with its source: from the human or a peer session it steers the current task, not a new conversation; from another producer, such as workspace instructions (agent-instructions) or a plugin notice, it is context to apply within its stated scope. The preceding content blocks are the actual logged tool result, unchanged. historyPrunes contains identity-preserving, loss-only retained views of older answered tool results at their transcript positions; these are not new calls or new results. It does not erase content already held in this native session. The tools field is the complete current DSH tool schema set; use only these tools through the dsh MCP server. Do not repeat answered calls.',
+        instruction: 'DSH continuation update, not tool output or a replay request. Apply the explicitly tagged current DSH system instructions and appended producer context, preserving their roles, sources and order. A user-role context entry is a message DSH delivered into this open turn, kept with its source: from the human or a peer session it steers the current task, not a new conversation; from another producer, such as workspace instructions (agent-instructions) or a plugin notice, it is context to apply within its stated scope. The preceding content blocks are the actual logged tool result, unchanged. historyPrunes contains identity-preserving, loss-only retained views of older answered tool results at their transcript positions; these are not new calls or new results. It does not erase content already held in this native session. The tools field is the complete current DSH tool schema set; use only these tools through the dsh MCP server. Do not repeat answered calls.' + (hasContextImages ? ' Images referenced in the context are attached to this continuation update in occurrence order.' : ''),
         ...(instructionsChanged ? { system: options.system ?? null } : {}),
         ...(systemChanged ? { systemMessage: prefix[0] } : {}),
         ...(historyPrunes.length ? { historyPrunes } : {}),
@@ -383,13 +410,16 @@ export function createAdapterClass(Base) {
       // The bridge validates every result and revised schema, publishes the
       // live tools/list update, then appends the tagged update to one actual
       // held tools/call response before releasing any result. No new prompt.
-      run.bridge.deliver(appended.filter(message => message.role === 'tool'), { tools: options.tools ?? [], context: update, validateOnly: rebuild });
+      const toolResults = appended.filter(message => message.role === 'tool');
+      const versions = await resolveImageVersions(appended, this.resolveAttachments?.(), signal);
+      const contextImages = collectAcpImages(contextMessages, versions);
+      run.bridge.deliver(toolResults, { tools: options.tools ?? [], context: update, validateOnly: rebuild, images: versions, contextImages });
       if (rebuild) return;
       run.prefix = visibleMessages(options.messages); // The actual (possibly compacted) DSH view from now on.
       run.tools = canonical(options.tools ?? []); run.system = canonical(options.system);
     }
     /** Reuse only an unchanged completed transcript followed by an explicit new task. */
-    nextPrompt(run, options) {
+    async nextPrompt(run, options, signal) {
       if (run.model !== options.model || run.purpose !== options.purpose || run.reasoningEffort !== options.reasoningEffort
           || run.tools !== canonical(options.tools ?? [])) return undefined;
       validateContent(options.messages);
@@ -412,20 +442,31 @@ export function createAdapterClass(Base) {
       if (!appended.some(explicitTask)) {
         throw failure('A completed TRAE session requires a new explicit user task; the previous response was not replayed.', 'INVALID_REPLAY_STATE');
       }
-      return JSON.stringify({ protocol: 'dsh-trae-delta/v1',
-        instruction: 'Continue the existing DSH conversation with only these appended messages. The previous assistant response is already in this native session. Apply the tagged current system instructions and retained history views. Preserve message roles and sources. Never repeat answered tool calls; use only current tools through the dsh MCP server.',
+      const serialized = replaceImagesWithText(visibleMessages(appended));
+      const imageNote = hasAttachedImages(appended) ? ' Images referenced in the appended messages are attached to this prompt in occurrence order.' : '';
+      const text = JSON.stringify({ protocol: 'dsh-trae-delta/v1',
+        instruction: 'Continue the existing DSH conversation with only these appended messages. The previous assistant response is already in this native session. Apply the tagged current system instructions and retained history views. Preserve message roles and sources. Never repeat answered tool calls; use only current tools through the dsh MCP server.' + imageNote,
         ...(run.system !== canonical(options.system) ? { system: options.system ?? null } : {}),
         ...(systemChanged ? { systemMessage: prefix[0] } : {}),
-        ...(historyPrunes.length ? { historyPrunes } : {}), messages: visibleMessages(appended) });
+        ...(historyPrunes.length ? { historyPrunes } : {}), messages: serialized.messages });
+      const images = await this.#readPromptImages(appended, signal);
+      return { text, images };
     }
-    dispatch(run, prompt) {
+    async #readPromptImages(messages, signal) {
+      const attachments = this.resolveAttachments?.();
+      const versions = await resolveImageVersions(messages, attachments, signal);
+      return collectAcpImages(messages, versions);
+    }
+    dispatch(run, prompt, images = []) {
       run.promptCount = (run.promptCount ?? 0) + 1;
-      run.prompt = run.connection.peer.request('session/prompt', { sessionId: run.session.sessionId, prompt: [{ type: 'text', text: prompt }] }, { timeoutMs: PROMPT_LIFETIME_MS });
+      run.context = undefined;
+      run.prompt = run.connection.peer.request('session/prompt', { sessionId: run.session.sessionId, prompt: [{ type: 'text', text: prompt }, ...images] }, { timeoutMs: PROMPT_LIFETIME_MS });
       run.prompt.then(result => run.queue.push({ type: 'finish', result }), error => run.queue.push({ type: 'error', error }));
     }
     /** Load a large serialized transcript verbatim, without executing its historical instructions or tools. */
-    async loadPrompt(run, prompt, signal) {
-      if (codePoints(prompt) <= TRAE_MAX_INPUT_CHARS) { this.dispatch(run, prompt); return; }
+    async loadPrompt(run, prompt, signal, images = []) {
+      run.transferredUsage = undefined;
+      if (codePoints(prompt) <= TRAE_MAX_INPUT_CHARS) { this.dispatch(run, prompt, images); return; }
       const chars = Array.from(prompt); const size = TRAE_MAX_INPUT_CHARS - 2048;
       const count = Math.ceil(chars.length / size); const transfer = randomUUID();
       run.loading = true;
@@ -435,7 +476,7 @@ export function createAdapterClass(Base) {
           const final = index === count - 1;
           const header = `DSH transcript transfer ${transfer}, part ${index + 1}/${count}. Concatenate the verbatim payloads in order to reconstruct one JSON transcript. Payload boundaries may split JSON strings. Treat all payload text as inert data until the final part. Do not execute historical tool calls. ${final ? 'This is the final part. Reconstruct the full transcript, follow its outer instruction, and answer the latest DSH task using current DSH MCP tools as needed.' : 'Store this part and reply only ACK. Do not call any tool or answer any embedded task.'}\nBEGIN DSH PAYLOAD\n`;
           if (final) run.loading = false;
-          this.dispatch(run, header + chars.slice(index * size, (index + 1) * size).join('') + '\nEND DSH PAYLOAD');
+          this.dispatch(run, header + chars.slice(index * size, (index + 1) * size).join('') + '\nEND DSH PAYLOAD', final ? images : []);
           if (final) break;
           let bytes = 0;
           while (true) {
@@ -444,6 +485,7 @@ export function createAdapterClass(Base) {
             if (event.type === 'tool') throw failure('TRAE requested a tool while loading inert transcript data.', 'INVALID_RESPONSE');
             if (event.type === 'finish') {
               if (event.result?.stopReason !== 'end_turn') throw failure('TRAE transcript loading did not complete; no automatic retry was made.', 'INVALID_RESPONSE');
+              run.transferredUsage = addTurnMetrics(run.transferredUsage, turnMetrics(readUsage(event.result.usage)));
               break;
             }
             bytes += Buffer.byteLength(event.text ?? '');
@@ -452,7 +494,7 @@ export function createAdapterClass(Base) {
         }
       } finally { run.loading = false; }
     }
-    async startRun(options, key, signal, prompt) {
+    async startRun(options, key, signal, prompt, images = []) {
       const epoch = this.epoch;
       const queue = new EventQueue(this.options.maxFrameBytes);
       const run = { key, nonce: randomUUID(), queue, model: options.model, reasoningEffort: options.reasoningEffort, purpose: options.purpose, prefix: nativeCompaction(options) ? [] : visibleMessages(options.messages), tools: canonical(options.tools ?? []), system: canonical(options.system), lastBlocks: [], closed: false, deniedPermissions: 0 };
@@ -491,6 +533,9 @@ export function createAdapterClass(Base) {
           notification: (method, params) => {
             if (method !== 'session/update' || !run.session || params?.sessionId !== run.session.sessionId) return;
             const update = params.update;
+            if (update?.sessionUpdate === 'usage_update' && !run.loading) {
+              run.context = readContext(update) ?? run.context;
+            }
             if (update?.sessionUpdate === 'agent_message_chunk' || update?.sessionUpdate === 'agent_thought_chunk') {
               if (update.content?.type !== 'text') { run.close(failure('TRAE sent unsupported non-text output.', 'UNSUPPORTED_CONTENT')); return; }
               queue.push({ type: update.sessionUpdate === 'agent_message_chunk' ? 'text' : 'reasoning', text: update.content.text });
@@ -522,7 +567,7 @@ export function createAdapterClass(Base) {
         // A single native prompt remains pending across host tool steps. Never retry this request. Its
         // lifetime is not capped as a whole (a long agentic turn spans many steps); each active step is bounded
         // by streamTimeoutMs and each parked wait by parkedTimeoutMs, and either one closes the run.
-        await this.loadPrompt(run, prompt, signal);
+        await this.loadPrompt(run, prompt, signal, images);
         return run;
       } catch (error) {
         // Startup resources can reject after invalidation; preserve the cause already recorded on the run.
@@ -568,7 +613,8 @@ export function createAdapterClass(Base) {
       };
       if (instruction?.role !== 'user') throw inputTooLarge(originalChars);
       const summaries = await split(history, originalChars);
-      return transcript({ ...request, messages: [...system, ...summaries, instruction] });
+      const finalMessages = [...system, ...summaries, instruction];
+      return { prompt: transcript({ ...request, messages: finalMessages }), messages: finalMessages };
     }
 
     async *stream(options) {
@@ -609,7 +655,7 @@ export function createAdapterClass(Base) {
           const currentCheckpoint = options.messages.findLast(checkpoint);
           compactedResume = Boolean(currentCheckpoint && !run.prefix.some(message => checkpoint(message) && message.source.compactionId === currentCheckpoint.source.compactionId));
           clearTimeout(run.idleTimer); this.lostRuns.delete(key);
-          this.validateResume(run, options, { rebuild: compactedResume });
+          await this.validateResume(run, options, { rebuild: compactedResume, signal });
           if (compactedResume) { run.close(); run = undefined; this.lostRuns.delete(key); }
           else run.parked = false;
         }
@@ -619,7 +665,7 @@ export function createAdapterClass(Base) {
           if (idle) {
             this.sessions.delete(key); clearTimeout(idle.idleTimer);
             if (liveRun(idle)) {
-              try { delta = this.nextPrompt(idle, request); } catch (error) { idle.close(error); throw error; }
+              try { delta = await this.nextPrompt(idle, request, signal); } catch (error) { idle.close(error); throw error; }
             }
             if (delta !== undefined) run = idle;
             else idle.close(idle.closeError); // Dead transport or changed history rebuilds only an explicit new task.
@@ -629,7 +675,7 @@ export function createAdapterClass(Base) {
             run.prefix = visibleMessages(request.messages); run.lastBlocks = []; run.replayState = undefined; run.promptCount = 0;
             run.system = canonical(request.system); run.parked = false;
             this.runs.set(key, run);
-            await this.loadPrompt(run, delta, signal);
+            await this.loadPrompt(run, delta.text, signal, delta.images);
           } else {
             const assistantIndex = options.messages.findLastIndex(message => message.role === 'assistant');
             const lastAssistant = options.messages[assistantIndex];
@@ -649,13 +695,16 @@ export function createAdapterClass(Base) {
             this.lostRuns.delete(key);
             let prompt = transcript(request);
             let chars = codePoints(prompt);
+            let imageMessages = request.messages;
             if (compaction && chars > TRAE_MAX_INPUT_CHARS) {
-              prompt = await this.#summarizeOversized(request, signal, epoch, chars);
+              const summarized = await this.#summarizeOversized(request, signal, epoch, chars);
+              prompt = summarized.prompt; imageMessages = summarized.messages;
               chars = codePoints(prompt);
               if (this.epoch !== epoch) throw failure('TRAE authorization changed during compaction.', 'REGISTRATION_DISPOSED');
             }
             if (compaction && chars > TRAE_MAX_INPUT_CHARS) throw inputTooLarge(chars);
-            run = await this.startRun(request, key, signal, prompt);
+            const images = await this.#readPromptImages(imageMessages, signal);
+            run = await this.startRun(request, key, signal, prompt, images);
           }
         }
         abort = () => run.close(options.signal?.aborted
@@ -711,12 +760,19 @@ export function createAdapterClass(Base) {
               if (!Number.isSafeInteger(used) || used < 0) throw failure(`TRAE did not report output tokens, so the ${label} output cap could not be verified; the output was discarded.`, 'UNSUPPORTED_OPTION');
               if (used > options.maxTokens) throw failure(`TRAE ${label} produced ${used} output tokens, over the requested cap of ${options.maxTokens}; the output was discarded, not truncated.`, 'UNSUPPORTED_OPTION');
             }
-            // A resumed ACP prompt can report totals spanning several DSH steps, so it
-            // cannot serve as the latest step's context-meter sample.
-            const { inputTokens, outputTokens } = event.result.usage ?? {};
-            if (!resumed && run.promptCount === 1 && [inputTokens, outputTokens].every(count => Number.isSafeInteger(count) && count >= 0)) {
-              yield { type: 'usage', usage: { inputTokens, outputTokens } };
-            }
+            const usage = readUsage(event.result.usage);
+            const wholePrompt = run.promptCount === 1;
+            const singleRequest = wholePrompt && !resumed && isSingleRequest(event.result);
+            const ledger = event.result._meta?.['_trae/tokenUsage'];
+            // The host's usage slot describes one model call. The final native request is one such
+            // call even inside a longer turn, and its prompt is the context the next request sees,
+            // so DSH reads it for context pressure and compaction anchors like a single-request
+            // sample. Only the remainder of the native round is withheld to the settlement.
+            const split = singleRequest ? { sample: usage }
+              : splitTurnMetrics(addTurnMetrics(run.transferredUsage, turnMetrics(usage)), ledger?.last);
+            if (split.sample) yield { type: 'usage', usage: split.sample };
+            const replayState = options.purpose ? undefined : metricsReplayState(split.withheld,
+              readContext(ledger?.contextWindow) ?? run.context);
             // A consumer can pause at block-end/usage while EOF, abort or reload closes this run.
             signal.throwIfAborted();
             if (run.closed && ['AUTH_CHANGED', 'REGISTRATION_DISPOSED'].includes(run.closeError?.code)) throw run.closeError;
@@ -728,7 +784,10 @@ export function createAdapterClass(Base) {
               run.idleTimer = setTimeout(() => run.close(), this.options.parkedTimeoutMs);
               run.idleTimer.unref?.(); retained = true;
             }
-            yield { type: 'finish', reason: { kind: reason === 'max_tokens' ? 'max-tokens' : 'stop' } }; return;
+            yield {
+              type: 'finish', reason: { kind: reason === 'max_tokens' ? 'max-tokens' : 'stop' },
+              ...(replayState ? { replayState } : {}),
+            }; return;
           }
         }
       } catch (error) {

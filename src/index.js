@@ -2,6 +2,7 @@ import z from '@deepseek-ai/schemastery';
 import { LlmAdapter } from '@deepseek-ai/dsh-llm';
 import { credentialKey } from '@deepseek-ai/dsh-credentials';
 import { createAdapterClass } from './adapter.js';
+import { metricsProjection } from './response-metrics.js';
 import { reauthorizeBrowser } from './auth.js';
 import { installUiRemote } from './ui-remote.js';
 import { createBoundedAuxiliaryStream } from './auxiliary.js';
@@ -27,12 +28,14 @@ export const Config = z.object({
 });
 
 export function apply(ctx, config) {
+  ctx.inject(['sessionProjections'], async scoped => { await scoped.sessionProjections.register(metricsProjection); });
   const options = resolveOptions(config);
   const key = credentialKey(name, PROVIDER);
   let signingIn = 0; // overlapping flows (Settings panel + Models page) must not clear each other's guard
   const Adapter = createAdapterClass(LlmAdapter);
   const adapter = new Adapter(options, async () => signingIn > 0 ? undefined : ctx.credentials.readRecord(key), {
     boundedAuxiliaryStream: createBoundedAuxiliaryStream(options, ctx.llm),
+    resolveAttachments: () => ctx.get('attachments'),
     // A preset's isolated pruning service can differ from the Host realm visible through agent.ctx.
     pruneToolContent: (content, sessionId) => {
       const agent = ctx.get('agents')?.get(sessionId);

@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "TRAE",
-    "description": "通过浏览器登录具备 CLI 权益的 TRAE CN 企业账号，将账号分配的模型接入 DSH 原生模型选择器，并显示 ACP 智能体桥接标记。官方 TRAE CLI 负责认证与令牌刷新；不使用 API Key、PAT，也不读取 Desktop 凭据。需要 TRAE CLI 2.0 及企业 CLI 权益。仅文本 ACP 桥接，支持 DSH 工具往返、按模型选择推理强度及原生 MAX 上下文模型。"
+    "description": "通过浏览器登录具备 CLI 权益的 TRAE CN 企业账号，将账号分配的模型接入 DSH 原生模型选择器，并显示 ACP 智能体桥接标记。官方 TRAE CLI 负责认证与令牌刷新；不使用 API Key、PAT，也不读取 Desktop 凭据。需要 TRAE CLI 2.0 及企业 CLI 权益。支持 DSH 工具往返、支持图片输入的模型可使用图片附件、按模型选择推理强度及原生 MAX 上下文模型。"
   },
   "config": {
     "cliPath": "TRAE CLI 可执行文件（traecli 或绝对路径）",

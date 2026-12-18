@@ -7,7 +7,7 @@ import vm from 'node:vm';
 const root = resolve(import.meta.dirname, '..');
 const source = readFileSync(resolve(root, 'client.js'), 'utf8');
 // Pure formatting/locale tests only. This does not emulate React/DOM or verify rendering.
-const helpers = vm.runInNewContext(`${source.slice(source.indexOf('    function formatTokens('), source.indexOf('    function ModelList('))}\n({ formatTokens, loadGroup, modelReasoning, formatQuota, formatSpent })`);
+const helpers = vm.runInNewContext(`${source.slice(source.indexOf('    function formatTokens('), source.indexOf('    function ModelList('))}\n({ formatTokens, loadGroup, modelReasoning, formatQuota, formatSpent, combineUsageMetrics, formatCompactTokens, formatExactTokens, formatUsagePercent })`);
 const dictionaries = vm.runInNewContext(`${source.slice(source.indexOf('    const dictionaries = '), source.indexOf('    const css = '))}\ndictionaries`);
 
 test('TRAE uses the official monochrome symbol and neutral theme surfaces', () => {
@@ -104,6 +104,11 @@ test('model list renders account rows, keeps missing output unknown and avoids e
   assert.match(source, /rel: 'noopener noreferrer'/u);
 });
 
+test('image-capable models are marked in the settings page', () => {
+  assert.ok(source.includes("model.supportsImages === true ? h('span', { className: 'tp-badge' }, t('imageBadge')) : null"));
+  assert.ok(source.includes("field(t('imageInput'), t('imageInputSupported'), t('imageInputTitle'))"));
+  for (const lang of ['en', 'zh']) { assert.ok(dictionaries[lang].imageBadge); assert.ok(dictionaries[lang].imageInputSupported); }
+});
 test('daily quota formatting distinguishes zero remaining from no daily allowance', () => {
   assert.equal(helpers.formatQuota({ remaining: 74.16666, limit: 80 }), '74.17 / 80');
   assert.equal(helpers.formatQuota({ remaining: 0, limit: 80 }), '0 / 80');
@@ -128,4 +133,39 @@ test('spent block totals every reported daily quota pool', () => {
   assert.equal(helpers.formatSpent({ remaining: 247.0235, limit: 356 }), '108.98 / 356 (31%)');
   assert.equal(helpers.formatSpent({ remaining: 80, limit: 80 }), '0 / 80 (0%)');
   assert.equal(helpers.formatSpent({ remaining: 0, limit: 58 }), '58 / 58 (100%)');
+});
+
+test('combined usage merges standard tokenUsage with withheld TRAE totals', () => {
+  const standard = { uncachedInputTokens: 100, outputTokens: 20, cacheReadTokens: 300, cacheWriteTokens: 50 };
+  const trae = { input: 500, output: 10, cacheRead: 400, cacheWrite: 20, knownCacheInput: 500, context: { used: 100, size: 1000 } };
+  assert.deepEqual(JSON.parse(JSON.stringify(helpers.combineUsageMetrics(standard, [trae, null]))), {
+    uncachedInputTokens: 180, outputTokens: 30, cacheReadTokens: 700, cacheWriteTokens: 70,
+    billedInput: 950, totalTokens: 980, knownCacheInput: 950, cacheHit: 700 / 950, context: { used: 100, size: 1000 },
+  });
+  const unknown = helpers.combineUsageMetrics(undefined, [
+    { input: 100, output: 5, cacheRead: 0, cacheWrite: 0, knownCacheInput: 0, context: null },
+  ]);
+  assert.equal(unknown.totalTokens, 105);
+  assert.equal(unknown.cacheHit, null);
+    assert.equal(helpers.combineUsageMetrics(standard, []).totalTokens, 470);
+  });
+
+test('a forwarded final request and its withheld remainder combine back to the native turn', () => {
+  // DSH standard buckets describe the forwarded final request; traeResponseMetrics holds the rest of the turn.
+  const standard = { uncachedInputTokens: 50, outputTokens: 10, cacheReadTokens: 250, cacheWriteTokens: 0 };
+  const trae = { input: 700, output: 30, cacheRead: 550, cacheWrite: 80, knownCacheInput: 700, context: { used: 310, size: 1000 } };
+  const combined = helpers.combineUsageMetrics(standard, [trae]);
+  assert.equal(combined.billedInput, 1000);
+  assert.equal(combined.cacheReadTokens, 800);
+  assert.equal(combined.cacheWriteTokens, 80);
+  assert.equal(combined.outputTokens, 40);
+  assert.equal(combined.totalTokens, 1040);
+});
+
+test('usage metrics replace the standard usage pill instead of adding a separate line', () => {
+  assert.doesNotMatch(source, /multi-request|moreTokens|trae-response-metrics|cursor-response-metrics/u);
+  assert.match(source, /id: 'usage', order: 1, priority: -10/u);
+  assert.match(source, /useProjection\('tokenUsage'\)/u);
+  assert.match(source, /useProjection\('traeResponseMetrics'\)/u);
+  assert.match(source, /useProjection\('cursorResponseMetrics'\)/u);
 });

@@ -35,6 +35,18 @@ test('native model facts are bounded projections, not raw metadata or invented o
   for (const percent of [0, 133, 193, 575, 1_000_000]) assert.equal(modelRoster(session([entry('p', { load: { percent } })])).models[0].loadPercent, percent);
 });
 
+test('model image capability projection preserves explicit modality facts', () => {
+  const native = session([
+    entry('vision', { contextWindow: 200_000, inputModalities: ['text', 'image'] }),
+    entry('text', { contextWindow: 200_000, inputModalities: ['text'] }),
+    entry('legacy', { contextWindow: 200_000 }),
+  ]);
+  const models = modelRoster(native).models;
+  assert.equal(models[0].supportsImages, true);
+  assert.equal(models[1].supportsImages, false);
+  assert.equal(models[2].supportsImages, undefined);
+  assert.equal(projectModelDetails([{ id: 'x', name: 'X', supportsImages: true }])[0].supportsImages, true);
+});
 test('projection enforces model/string/effort bounds and detaches nested lists', () => {
   const models = projectModelDetails([{ id: 'a', name: 'A', reasoningInspection: 'inspected', reasoningEfforts: ['low', 'high'], defaultReasoningEffort: 'high' },
     { id: 'a', name: 'duplicate' }, { id: '', name: 'empty' }, { id: 'long', name: 'x'.repeat(257) }]);

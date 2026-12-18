@@ -32,7 +32,7 @@ async function installedRegression(root) {
       bridge: { deliver(results, update) { this.results = structuredClone(results); this.update = structuredClone(update); } } });
     const options = { provider: 'trae-cn-enterprise', model: 'assigned', messages: [...structuredClone(prefix), assistant, current] };
     options.messages[1].content = structuredClone(retained); options.messages[2].content = structuredClone(retained);
-    const run = makeRun(); adapter.validateResume(run, options);
+    const run = makeRun(); await adapter.validateResume(run, options);
     assert.deepEqual(run.bridge.results, [current]);
     assert.deepEqual(run.bridge.update.context.historyPrunes.map(item => item.position), [1, 2]);
     assert.deepEqual(run.prefix, options.messages);
@@ -48,7 +48,7 @@ async function installedRegression(root) {
       if (mutation === 'changed-id') changed.messages[1].id = 'forged';
       if (mutation === 'changed-outcome') changed.messages[1].isError = true;
       if (mutation === 'mixed') changed.messages[2].content.at(-1).text += 'FORGED';
-      assert.throws(() => adapter.validateResume(refused, changed), { code: 'INVALID_REPLAY_STATE' }, mutation);
+      await assert.rejects(adapter.validateResume(refused, changed), { code: 'INVALID_REPLAY_STATE' }, mutation);
       assert.equal(refused.bridge.results, undefined, mutation);
     }
   }

@@ -2,7 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { TRAE_BRIDGE_CONTEXT_TOKENS, TRAE_MAX_INPUT_CHARS, createAdapterClass, transcript } from '../src/adapter.js';
 import { permissionOutcome } from '../src/acp.js';
+import { metricsProjection, splitTurnMetrics } from '../src/response-metrics.js';
 import { PROVIDER, resolveOptions } from '../src/options.js';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 const options = resolveOptions({ cliPath: '/test/traecli', cliHome: '/test/trae-home', modelCacheMs: 5000 });
 const grant = { kind: 'grant', payload: { version: 1, mode: 'cn-enterprise-browser', configuredCliPath: options.cliPath, cliPath: options.cliPath, cliHome: options.cliHome, loginBaseURL: '' } };
@@ -11,9 +15,13 @@ const assistant = content => ({ role: 'assistant', source: { kind: 'model', prov
 const callOptions = overrides => ({ provider: PROVIDER, model: 'assigned', sessionId: 'session-1', messages: [user('hello')], ...overrides });
 const collect = async stream => { const result = []; for await (const chunk of stream) result.push(chunk); return result; };
 const tick = () => new Promise(resolve => setImmediate(resolve));
+const imageRef = { attachmentId: 'sha256:abc123', mediaType: 'image/png', bytes: 3, width: 2, height: 2, name: 'shot.png' };
+const imageAttachments = { async readImageRequest(ref, target) { assert.equal(ref.attachmentId, imageRef.attachmentId); assert.equal(target.maxImageBytes, 1024 * 1024); return { data: Uint8Array.from([1, 2, 3]), mediaType: 'image/png', width: 2, height: 2, bytes: 3 }; } };
 
-function fixture({ noGrant = false, modelEmpty = false, promptReject } = {}) {
-  const connections = []; let bridge; let currentGrant = noGrant ? undefined : grant;
+function fixture({ noGrant = false, modelEmpty = false, promptReject, options: testOptions = options, attachments } = {}) {
+  const connections = []; let bridge;
+  const fixtureGrant = testOptions === options ? grant : { kind: 'grant', payload: { version: 1, mode: 'cn-enterprise-browser', configuredCliPath: testOptions.cliPath, cliPath: testOptions.cliPath, cliHome: testOptions.cliHome, loginBaseURL: '' } };
+  let currentGrant = noGrant ? undefined : fixtureGrant;
   class Bridge {
     constructor(tools, onCall) { this.tools = structuredClone(tools ?? []); this.onCall = onCall; this.pending = new Map(); this.closed = false; }
     async listen() { return { url: 'http://127.0.0.1:1/mcp', token: 'fixture-token' }; }
@@ -23,8 +31,8 @@ function fixture({ noGrant = false, modelEmpty = false, promptReject } = {}) {
     close() { this.closed = true; }
   }
   const Adapter = createAdapterClass(class {});
-  const adapter = new Adapter(options, async () => currentGrant, {
-    prepareHome: async () => {}, executablePath: async () => options.cliPath,
+  const adapter = new Adapter(testOptions, async () => currentGrant, {
+    prepareHome: async () => {}, executablePath: async () => testOptions.cliPath, resolveAttachments: attachments ? () => attachments : undefined,
     makeBridge: (tools, onCall) => (bridge = new Bridge(tools, onCall)),
     open: async (_file, _options, handlers, _signal, launch) => {
       const connection = { handlers, launch, initialize: { agentCapabilities: { mcpCapabilities: { http: true } } }, closed: false,
@@ -65,6 +73,63 @@ test('catalog contains only assigned IDs with explicit ACP bridge badge', async 
   assert.deepEqual(f.adapter.modelDetails, [{ id: 'assigned', name: 'Assigned model', reasoningInspection: 'inspected', reasoningEfforts: [] }]);
   assert.equal(f.connections[0].selections.length, 1); assert.equal(f.connections[0].promptParams, undefined);
 });
+test('CLI model cache marks image-capable models in catalog and settings projection', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'trae-image-'));
+  try {
+    await mkdir(join(home, 'cli'));
+    await writeFile(join(home, 'cli', 'models_cache.json'), JSON.stringify({ models: [{ slug: 'assigned', input_modalities: ['text', 'image'] }] }));
+    const testOptions = resolveOptions({ cliPath: '/test/traecli', cliHome: home, modelCacheMs: 5000 });
+    const f = fixture({ options: testOptions });
+    const models = await f.adapter.listModels(PROVIDER);
+    assert.deepEqual(models.map(model => model.inputModalities), [['text', 'image']]);
+    assert.equal(f.adapter.modelDetails[0].supportsImages, true);
+    assert.equal((await f.adapter.resolveModel(PROVIDER, 'assigned')).inputModalities.includes('image'), true);
+    assert.equal(f.connections[0].promptParams, undefined);
+  } finally { await rm(home, { recursive: true, force: true }); }
+});
+test('image prompts attach ACP image blocks after the transcript text', async () => {
+  const f = fixture({ attachments: imageAttachments });
+  const request = callOptions({ messages: [{ role: 'user', content: [{ type: 'text', text: 'what is this?' }, { type: 'image', attachment: imageRef }] }] });
+  const stream = f.adapter.stream(request); const first = stream.next();
+  while (!f.connections.length) await tick();
+  const connection = f.connections[0];
+  const prompt = connection.promptParams.prompt;
+  assert.equal(prompt.length, 2);
+  assert.equal(prompt[0].type, 'text'); assert.equal(prompt[1].type, 'image');
+  const parsed = JSON.parse(prompt[0].text);
+  assert.match(parsed.instruction, /attached to this prompt in occurrence order/u);
+  assert.match(parsed.messages[0].content[1].text, /Image 1: shot[.]png/u);
+  assert.deepEqual(prompt[1], { type: 'image', data: 'AQID', mimeType: 'image/png' });
+  connection.finish({ stopReason: 'end_turn' }); await first; await collect(stream);
+});
+test('image-only and offloaded images use placeholders and only attach live bytes', async () => {
+  const imageOnly = transcript({ messages: [{ role: 'user', content: [{ type: 'image', attachment: imageRef }] }] });
+  const parsed = JSON.parse(imageOnly);
+  assert.match(parsed.messages[0].content[0].text, /Image 1: shot[.]png/u);
+  const f = fixture();
+  const request = callOptions({ messages: [{ role: 'user', content: [{ type: 'text', text: 'see' }, { type: 'image', attachment: imageRef, offloaded: true }] }] });
+  const stream = f.adapter.stream(request); const first = stream.next();
+  while (!f.connections.length) await tick();
+  const connection = f.connections[0];
+  assert.equal(connection.promptParams.prompt.length, 1);
+  const sent = JSON.parse(connection.promptParams.prompt[0].text);
+  assert.match(sent.messages[0].content[1].text, /omitted to fit request image limits/u);
+  connection.finish({ stopReason: 'end_turn' }); await first; await collect(stream);
+});
+test('image prompt without the DSH attachment service fails explicitly before dispatch', async () => {
+  const f = fixture();
+  const chunks = await collect(f.adapter.stream(callOptions({ messages: [{ role: 'user', content: [{ type: 'text', text: 'see' }, { type: 'image', attachment: imageRef }] }] })));
+  assert.equal(chunks.at(-1).reason.failure.code, 'UNSUPPORTED_CONTENT');
+  assert.equal(f.connections.length, 0);
+});
+test('image request budget reports offloadImages before dispatch', async () => {
+  const f = fixture({ attachments: imageAttachments });
+  const content = Array.from({ length: 51 }, () => ({ type: 'image', attachment: imageRef }));
+  const chunks = await collect(f.adapter.stream(callOptions({ messages: [{ role: 'user', content }] })));
+  assert.equal(chunks.at(-1).reason.failure.code, 'IMAGE_OFFLOAD_REQUIRED');
+  assert.equal(chunks.at(-1).reason.failure.offloadImages, 10);
+  assert.equal(f.connections.length, 0);
+});
 test('unauthorized catalog is empty, unknown model fails without generation', async () => {
   const missing = fixture({ noGrant: true }); assert.deepEqual(await missing.adapter.listModels(PROVIDER), []);
   await assert.rejects(missing.adapter.resolveModel(PROVIDER, 'assigned'), { code: 'MISSING_CREDENTIAL' });
@@ -101,8 +166,33 @@ test('MCP tool handoff survives a 600-second DSH wait and resumes the same promp
   assert.deepEqual(f.bridge.results, [result]); assert.equal(f.connections.length, 1);
   t.mock.timers.tick(60_000);
   assert.equal(connection.closed, false);
-  connection.emit('Done.'); connection.finish({ stopReason: 'end_turn' });
+  connection.handlers.notification('session/update', {
+    sessionId: connection.promptParams.sessionId, update: { sessionUpdate: 'usage_update', used: 7030, size: 950000 },
+  });
+  connection.emit('Done.'); connection.finish({ stopReason: 'end_turn',
+    usage: { inputTokens: 20609, outputTokens: 207, cachedReadTokens: 20352, cachedWriteTokens: 0 } });
   const done = [(await resumed).value, ...await collect(next)]; assert.equal(done.at(-1).reason.kind, 'stop');
+  assert.equal(done.some(chunk => chunk.type === 'usage'), false);
+  const event = { type: 'assistant/message', data: { message: { ...assistant([]), source: {
+    ...assistant([]).source, replayState: done.at(-1).replayState,
+  } } } };
+  const stats = metricsProjection.apply(metricsProjection.init(), event);
+  assert.deepEqual(metricsProjection.wire.viewSchema.parse(stats), {
+    input: 20609, output: 207, cacheRead: 20352, cacheWrite: 0, knownCacheInput: 20609, context: { used: 7030, size: 950000 },
+  });
+  assert.equal(metricsProjection.apply(stats, { type: 'model/selection', data: { provider: 'cursor' } }).context, null);
+});
+
+test('withheld TRAE metrics preserve cache-write buckets and reject inconsistent samples', () => {
+  const event = (turn, provider = PROVIDER) => ({ type: 'assistant/message', data: { message: { source: {
+    provider, replayState: { response: { traeResponseMetrics: { turn } } },
+  } } } });
+  const state = metricsProjection.apply(metricsProjection.init(), event({ input: 100, output: 5, cacheRead: 40, cacheWrite: 10 }));
+  assert.deepEqual(metricsProjection.wire.viewSchema.parse(state), {
+    input: 100, output: 5, cacheRead: 40, cacheWrite: 10, knownCacheInput: 100, context: null,
+  });
+  assert.equal(metricsProjection.apply(state, event({ input: 100, output: 5, cacheRead: 40, cacheWrite: 10 }, 'other')), state);
+  assert.equal(metricsProjection.apply(state, event({ input: 100, output: 5, cacheRead: 40, cacheWrite: 70 })), state);
 });
 test('history/model/purpose/source/result mismatch closes parked run without replay', async () => {
   for (const mutation of ['history', 'model', 'purpose', 'source', 'result', 'role', 'nonce']) {
@@ -358,7 +448,7 @@ test('exact trusted pruning of an older identified tool result resumes the same 
   assert.equal([(await resume.first).value, ...await collect(resume.stream)].at(-1).reason.kind, 'stop');
 });
 
-test('trusted pruning cannot authorize forged history or partially release a mixed continuation', () => {
+test('trusted pruning cannot authorize forged history or partially release a mixed continuation', async () => {
   const original = [{ type: 'text', text: 'Original full result' }];
   const retained = [{ type: 'text', text: 'Exact retained result' }];
   for (const mutation of ['missing-service', 'throwing-service', 'within-budget', 'content', 'id', 'source', 'call-id', 'outcome', 'role', 'order', 'user', 'assistant', 'mixed']) {
@@ -383,7 +473,7 @@ test('trusted pruning cannot authorize forged history or partially release a mix
     if (mutation === 'user') input.messages[0].content[0].text = 'Changed task';
     if (mutation === 'assistant') input.messages[2].content[0].text = 'Changed reply';
     if (mutation === 'mixed') input.messages[3].content[0].text = 'One forged result among valid prunes';
-    assert.throws(() => f.adapter.validateResume(run, input), { code: 'INVALID_REPLAY_STATE' }, mutation);
+    await assert.rejects(f.adapter.validateResume(run, input), { code: 'INVALID_REPLAY_STATE' }, mutation);
     assert.equal(delivered, false, mutation); assert.deepEqual(run.prefix, prefix, mutation);
   }
 });
@@ -735,12 +825,86 @@ test('ordinary one-step ACP usage is forwarded when both counters are available'
   const f = fixture();
   const { stream, first, connection } = await started(f, callOptions());
   connection.emit('Done');
-  connection.finish({ stopReason: 'end_turn', usage: { inputTokens: 30, outputTokens: 4 } });
+  connection.finish({ stopReason: 'end_turn',
+    usage: { inputTokens: 30, outputTokens: 4, totalTokens: 34, cachedReadTokens: 20, cachedWriteTokens: 5, thoughtTokens: 2 } });
   const chunks = [(await first).value, ...await collect(stream)];
-  assert.deepEqual(chunks.at(-2), { type: 'usage', usage: { inputTokens: 30, outputTokens: 4 } });
+  assert.deepEqual(chunks.at(-2), { type: 'usage', usage: {
+    inputTokens: 5, outputTokens: 4, totalTokens: 34, cacheReadTokens: 20, cacheWriteTokens: 5, reasoningTokens: 2,
+  } });
+  assert.equal(chunks.at(-1).replayState, undefined);
 });
 
-test('TRAE Timeline reports are isolated tool-free capped native calls', async () => {
+  test('a native multi-request turn forwards its final request and withholds the remainder', async () => {
+    const { stream, first, connection } = await started(fixture(), callOptions());
+    const turn = { inputTokens: 250, outputTokens: 12 };
+    connection.emit('Done');
+    connection.finish({ stopReason: 'end_turn', usage: turn, _meta: {
+      '_trae/tokenUsage': { turn, last: { inputTokens: 130, outputTokens: 5 }, contextWindow: { used: 135, size: 1000 } },
+    } });
+    const chunks = [(await first).value, ...await collect(stream)];
+    assert.deepEqual(chunks.at(-2), { type: 'usage', usage: { inputTokens: 130, outputTokens: 5 } });
+    assert.deepEqual(chunks.at(-1).replayState.response.traeResponseMetrics, {
+      turn: { input: 120, output: 7, cacheRead: null, cacheWrite: 0 }, context: { used: 135, size: 1000 },
+    });
+  });
+
+  test('a resumed native turn forwards its final request and withholds the rest with its cache buckets', async () => {
+    const f = fixture(); const request = callOptions({ tools: [{ name: 'read', description: 'read', parameters: {} }] });
+    const { stream, first, connection } = await started(f, request);
+    connection.emit('Reading.'); f.bridge.call();
+    const chunks = [(await first).value, ...await collect(stream)];
+    const blocks = chunks.filter(item => item.type === 'block-end').map(item => item.block);
+    const result = { role: 'tool', toolCallId: 'call-0', content: [{ type: 'text', text: 'ok' }] };
+    const next = f.adapter.stream(callOptions({ tools: request.tools, messages: [...request.messages, assistant(blocks), result] }));
+    const resumed = next.next(); await tick();
+    assert.deepEqual(f.bridge.results, [result]);
+    const turn = { inputTokens: 1000, outputTokens: 40, cachedReadTokens: 800, cachedWriteTokens: 100 };
+    connection.emit('Done.');
+    connection.finish({ stopReason: 'end_turn', usage: turn, _meta: { '_trae/tokenUsage': { turn,
+      last: { inputTokens: 300, outputTokens: 10, cachedReadTokens: 250, cachedWriteTokens: 20 },
+      contextWindow: { used: 310, size: 1000 },
+    } } });
+    const done = [(await resumed).value, ...await collect(next)]; assert.equal(done.at(-1).reason.kind, 'stop');
+    assert.deepEqual(done.filter(chunk => chunk.type === 'usage'), [{ type: 'usage', usage: { inputTokens: 30, outputTokens: 10, cacheReadTokens: 250, cacheWriteTokens: 20 } }]);
+    assert.deepEqual(done.at(-1).replayState.response.traeResponseMetrics, {
+      turn: { input: 700, output: 30, cacheRead: 550, cacheWrite: 80 }, context: { used: 310, size: 1000 },
+    });
+    const event = { type: 'assistant/message', data: { message: { ...assistant([]), source: { ...assistant([]).source, replayState: done.at(-1).replayState } } } };
+    assert.deepEqual(metricsProjection.wire.viewSchema.parse(metricsProjection.apply(metricsProjection.init(), event)), {
+      input: 700, output: 30, cacheRead: 550, cacheWrite: 80, knownCacheInput: 700, context: { used: 310, size: 1000 },
+    });
+  });
+
+  test('an inconsistent native ledger withholds the whole turn instead of forwarding a sample', async () => {
+    const { stream, first, connection } = await started(fixture(), callOptions());
+    const turn = { inputTokens: 100, outputTokens: 10 };
+    connection.emit('Done');
+    connection.finish({ stopReason: 'end_turn', usage: turn, _meta: { '_trae/tokenUsage': { turn, last: { inputTokens: 130, outputTokens: 5 } } } });
+    const chunks = [(await first).value, ...await collect(stream)];
+    assert.equal(chunks.some(chunk => chunk.type === 'usage'), false);
+    assert.deepEqual(chunks.at(-1).replayState.response.traeResponseMetrics, { turn: { input: 100, output: 10, cacheRead: null, cacheWrite: 0 } });
+  });
+
+  test('a native turn without a readable aggregate still forwards its final request', async () => {
+    const { stream, first, connection } = await started(fixture(), callOptions());
+    connection.emit('Done');
+    connection.finish({ stopReason: 'end_turn', _meta: { '_trae/tokenUsage': { last: { inputTokens: 130, outputTokens: 5 }, contextWindow: { used: 135, size: 1000 } } } });
+    const chunks = [(await first).value, ...await collect(stream)];
+    assert.deepEqual(chunks.at(-2), { type: 'usage', usage: { inputTokens: 130, outputTokens: 5 } });
+    assert.deepEqual(chunks.at(-1).replayState.response.traeResponseMetrics, { context: { used: 135, size: 1000 } });
+  });
+
+  test('native turn split keeps unknown remainders unknown and drops empty ones', () => {
+    const turn = { input: 250, output: 12, cacheRead: null, cacheWrite: 0 };
+    assert.deepEqual(splitTurnMetrics(turn, { inputTokens: 250, outputTokens: 12 }), { sample: { inputTokens: 250, outputTokens: 12 }, withheld: undefined });
+    assert.deepEqual(splitTurnMetrics(null, { inputTokens: 130, outputTokens: 5 }), { sample: { inputTokens: 130, outputTokens: 5 }, withheld: null });
+    assert.deepEqual(splitTurnMetrics(turn), { withheld: turn });
+    assert.deepEqual(splitTurnMetrics({ ...turn, cacheRead: 200 }, { inputTokens: 130, outputTokens: 5 }), {
+      sample: { inputTokens: 130, outputTokens: 5 }, withheld: { input: 120, output: 7, cacheRead: null, cacheWrite: 0 },
+    });
+  });
+
+  test('TRAE Timeline reports are isolated tool-free capped native calls', async () => {
   for (const used of [10, 101, undefined]) {
     const f = fixture();
     const main = await started(f, callOptions({ tools: readTool }));
@@ -866,6 +1030,9 @@ test('a conversation over the single-prompt cap loads verbatim in bounded parts 
   assert.equal(chunks.at(-1).reason.kind, 'stop');
   assert.deepEqual(chunks.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text), ['Loaded']);
   assert.equal(chunks.some(chunk => chunk.type === 'usage'), false, 'the final transfer prompt is not the whole DSH request');
+  assert.deepEqual(chunks.at(-1).replayState.response.traeResponseMetrics.turn, {
+    input: 300, output: 5, cacheRead: null, cacheWrite: 0,
+  });
   assert.equal(f.connections.length, 1); f.adapter.dispose();
 });
 
