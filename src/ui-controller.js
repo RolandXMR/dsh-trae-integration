@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { executablePath, failure } from './process.js';
 import { REAUTH_RECORD, cliLogout, matchesGrant } from './auth.js';
 import { PROVIDER } from './options.js';
-import { projectModelDetails } from './acp.js';
+import { maxBaseId, projectModelDetails } from './acp.js';
 import { readAccountInfo } from './account-info.js';
 
 /** User-only controls over the same registered DSH authorization flow. No credential values leave Host. */
@@ -58,7 +58,7 @@ export function createUiController({ authorization, credentials, key, options, a
       }
       const quotas = new Map((accountInfo.models ?? []).map(model => [model.id, model.dailyQuota]));
       for (const model of models) {
-        const quota = quotas.get(model.id.endsWith('@max') ? model.id.slice(0, -4) : model.id);
+        const quota = quotas.get(maxBaseId(model.id) ?? model.id);
         if (quota) model.dailyQuota = { ...quota };
       }
     } else { cachedInfo = undefined; infoAt = 0; infoKey = undefined; }
