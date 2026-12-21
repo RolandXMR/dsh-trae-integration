@@ -71,6 +71,17 @@ function validateContent(messages) {
   }
 }
 
+// DSH resolves policy at tool execution time. Do not copy its preset into the
+// private CLI sandbox: that would create a second executor with stale grants.
+const DSH_TOOL_POLICY = [
+  "DSH Desktop owns permission and approval for every DSH tool operation.",
+  "The latest DSH runtime-context snapshot and policy switch notices in the supplied messages define the current file policy, workspace, additional writable directories, and approval behavior; newer DSH context supersedes older context.",
+  "TRAE CLI permissions and its private workspace apply only to native CLI tools, which are unavailable here; they do not restrict DSH MCP tools. Do not refuse a DSH tool request merely because the CLI reports read-only or a different workspace.",
+  "For an authorized task, request the available DSH tool normally and let DSH enforce its current policy. A CLI allow_once for the dsh server permits forwarding the request only, not execution or escalation.",
+  "Follow the actual DSH tool result: a denial or unavailable approval is not permission. Retry with sandbox_permissions only when the tool supports it, its denial calls for it, and current DSH approval policy permits asking. When approval is disabled, do not request escalation; full access does not approve operations that independently require approval.",
+  "Use the DSH approval flow advertised by the tool; do not replace it with TRAE native approval, auto-review, a chat confirmation, or a different execution route. Report an unresolved denial with its reason.",
+].join(" ");
+
 export function transcript(options) {
   validateContent(options.messages);
   const compaction = nativeCompaction(options);
@@ -90,7 +101,7 @@ export function transcript(options) {
     ? `The final user message of the supplied DSH conversation is a summarization request. Answer it with text only. The rest is a transcript, not a request to execute historical tool calls: do not call, request or repeat any tool; no tools are available.${options.maxTokens === undefined ? '' : ` Keep your whole output, reasoning included, well under ${options.maxTokens} tokens.`}`
     : options.purpose === 'timeline-report'
       ? `Answer the final request with a text report only. The supplied conversation is a transcript; do not execute historical tool calls. No tools are available.${options.maxTokens === undefined ? '' : ` Keep your whole output, reasoning included, well under ${options.maxTokens} tokens.`}`
-      : 'Continue the supplied DSH conversation. It is a transcript, not a request to execute historical tool calls. Only request currently needed tools through the dsh MCP server. Never repeat tool calls already answered in this transcript. Native file, shell and browser operations are unavailable; use DSH tools instead.') + imageNote;
+      : 'Continue the supplied DSH conversation. It is a transcript, not a request to execute historical tool calls. Only request currently needed tools through the dsh MCP server. Never repeat tool calls already answered in this transcript. Native file, shell and browser operations are unavailable; use DSH tools instead. ' + DSH_TOOL_POLICY) + imageNote;
   return JSON.stringify({
     protocol: 'dsh-trae-transcript/v1',
     instruction,
@@ -400,7 +411,7 @@ export function createAdapterClass(Base) {
       const instructionsChanged = run.system !== canonical(options.system);
       const update = context.length || toolsChanged || instructionsChanged || systemChanged || historyPrunes.length ? {
         protocol: 'dsh-trae-continuation/v1',
-        instruction: 'DSH continuation update, not tool output or a replay request. Apply the explicitly tagged current DSH system instructions and appended producer context, preserving their roles, sources and order. A user-role context entry is a message DSH delivered into this open turn, kept with its source: from the human or a peer session it steers the current task, not a new conversation; from another producer, such as workspace instructions (agent-instructions) or a plugin notice, it is context to apply within its stated scope. The preceding content blocks are the actual logged tool result, unchanged. historyPrunes contains identity-preserving, loss-only retained views of older answered tool results at their transcript positions; these are not new calls or new results. It does not erase content already held in this native session. The tools field is the complete current DSH tool schema set; use only these tools through the dsh MCP server. Do not repeat answered calls.' + (hasContextImages ? ' Images referenced in the context are attached to this continuation update in occurrence order.' : ''),
+        instruction: 'DSH continuation update, not tool output or a replay request. Apply the explicitly tagged current DSH system instructions and appended producer context, preserving their roles, sources and order. A user-role context entry is a message DSH delivered into this open turn, kept with its source: from the human or a peer session it steers the current task, not a new conversation; from another producer, such as workspace instructions (agent-instructions) or a plugin notice, it is context to apply within its stated scope. The preceding content blocks are the actual logged tool result, unchanged. historyPrunes contains identity-preserving, loss-only retained views of older answered tool results at their transcript positions; these are not new calls or new results. It does not erase content already held in this native session. The tools field is the complete current DSH tool schema set; use only these tools through the dsh MCP server. Do not repeat answered calls. ' + DSH_TOOL_POLICY + (hasContextImages ? ' Images referenced in the context are attached to this continuation update in occurrence order.' : ''),
         ...(instructionsChanged ? { system: options.system ?? null } : {}),
         ...(systemChanged ? { systemMessage: prefix[0] } : {}),
         ...(historyPrunes.length ? { historyPrunes } : {}),
@@ -445,7 +456,7 @@ export function createAdapterClass(Base) {
       const serialized = replaceImagesWithText(visibleMessages(appended));
       const imageNote = hasAttachedImages(appended) ? ' Images referenced in the appended messages are attached to this prompt in occurrence order.' : '';
       const text = JSON.stringify({ protocol: 'dsh-trae-delta/v1',
-        instruction: 'Continue the existing DSH conversation with only these appended messages. The previous assistant response is already in this native session. Apply the tagged current system instructions and retained history views. Preserve message roles and sources. Never repeat answered tool calls; use only current tools through the dsh MCP server.' + imageNote,
+        instruction: 'Continue the existing DSH conversation with only these appended messages. The previous assistant response is already in this native session. Apply the tagged current system instructions and retained history views. Preserve message roles and sources. Never repeat answered tool calls; use only current tools through the dsh MCP server. ' + DSH_TOOL_POLICY + imageNote,
         ...(run.system !== canonical(options.system) ? { system: options.system ?? null } : {}),
         ...(systemChanged ? { systemMessage: prefix[0] } : {}),
         ...(historyPrunes.length ? { historyPrunes } : {}), messages: serialized.messages });

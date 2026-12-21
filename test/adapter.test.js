@@ -1070,6 +1070,75 @@ test('compaction transcript drops bridge provenance but keeps tool pairing; norm
   assert.deepEqual(normal.messages[0].source, { kind: 'user' }); assert.equal(normal.messages[0].id, 'm1');
 });
 
+const policySnapshot = (sandbox, approval) => ({
+  ...user(`Current DSH file policy: ${sandbox}. Session workspace: "/actual/project". ${sandbox === 'workspace-write' ? 'Additional writable directories: ["/actual/git"]. ' : ''}Approval prompts are ${approval === 'ask' ? 'enabled' : 'disabled'} in this session.`),
+  source: { kind: 'runtime-context', form: 'snapshot' },
+});
+
+function assertDshPolicy(instruction) {
+  assert.match(instruction, /DSH Desktop owns permission and approval/u);
+  assert.match(instruction, /newer DSH context supersedes older context/u);
+  assert.match(instruction, /do not restrict DSH MCP tools/u);
+  assert.match(instruction, /request the available DSH tool normally/u);
+  assert.match(instruction, /forwarding the request only, not execution or escalation/u);
+  assert.match(instruction, /a denial or unavailable approval is not permission/u);
+  assert.match(instruction, /When approval is disabled, do not request escalation/u);
+  assert.match(instruction, /full access does not approve operations that independently require approval/u);
+}
+
+test('every DSH sandbox and approval combination reaches initial and completed-session prompts unchanged', async () => {
+  for (const sandbox of ['read-only', 'workspace-write', 'danger-full-access']) {
+    for (const approval of ['ask', 'never']) {
+      const f = fixture();
+      try {
+        const current = policySnapshot(sandbox, approval);
+        const request = callOptions({ messages: [current, user('Perform the authorized task')] });
+        const original = structuredClone(request);
+        const a = await completed(f, request);
+        const initial = JSON.parse(a.connection.promptParams.prompt[0].text);
+        assertDshPolicy(initial.instruction); assert.deepEqual(initial.messages, request.messages);
+        const changed = policySnapshot(sandbox === 'read-only' ? 'workspace-write' : 'read-only', approval === 'ask' ? 'never' : 'ask');
+        const b = await completed(f, { ...request, messages: [...request.messages, a.logged, changed, user('Continue under the changed policy')] });
+        const delta = JSON.parse(b.connection.promptParams.prompt[0].text);
+        assertDshPolicy(delta.instruction);
+        assert.deepEqual(delta.messages, [changed, user('Continue under the changed policy')]);
+        assert.equal(f.connections.length, 1); assert.deepEqual(request, original);
+      } finally { f.adapter.dispose(); }
+    }
+  }
+});
+
+test('parked tools forward policy switches and DSH denials without granting execution or replaying', async () => {
+  for (const sandbox of ['read-only', 'workspace-write', 'danger-full-access']) {
+    for (const approval of ['ask', 'never']) {
+      const f = fixture();
+      try {
+        const request = callOptions({ tools: readTool, messages: [policySnapshot('workspace-write', 'ask'), user('Read the requested file')] });
+        const step = await started(f, request); f.bridge.call();
+        const chunks = [(await step.first).value, ...await collect(step.stream)];
+        const logged = assistant(chunks.filter(item => item.type === 'block-end').map(item => item.block));
+        const result = { role: 'tool', toolCallId: 'call-0', isError: true, content: [{ type: 'text', text: 'DSH denied the operation: approval unavailable.' }] };
+        const changed = policySnapshot(sandbox, approval);
+        const next = await started(f, { ...request, messages: [...request.messages, logged, result, changed] });
+        assert.deepEqual(f.bridge.results, [result]);
+        assertDshPolicy(f.bridge.update.context.instruction);
+        assert.deepEqual(f.bridge.update.context.context, [{ position: 1, message: changed }]);
+        assert.equal(f.bridge.pending.size, 0); assert.equal(f.connections.length, 1);
+        next.connection.emit('The DSH denial remains in effect.'); next.connection.finish({ stopReason: 'end_turn' });
+        assert.equal([(await next.first).value, ...await collect(next.stream)].at(-1).reason.kind, 'stop');
+      } finally { f.adapter.dispose(); }
+    }
+  }
+});
+
+test('tool-free auxiliary instructions do not invite DSH tool calls or escalation', () => {
+  for (const purpose of ['compaction', 'timeline-report']) {
+    const payload = JSON.parse(transcript(callOptions({ purpose, maxTokens: 100, messages: [policySnapshot('danger-full-access', 'ask'), user('Summarize')] })));
+    assert.match(payload.instruction, /No tools are available|no tools are available/u);
+    assert.doesNotMatch(payload.instruction, /request the available DSH tool|sandbox_permissions/u);
+  }
+});
+
 async function completed(f, request, text = 'answer') {
   const step = await started(f, request);
   step.connection.emit(text); step.connection.finish({ stopReason: 'end_turn' });

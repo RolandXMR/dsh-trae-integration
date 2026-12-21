@@ -124,8 +124,8 @@ window.__ModuleLoader__.load({
         failed: 'Could not complete the request. Check CLI access and retry.',
         missing: 'TRAE CLI not found. Install the official CLI or configure cliPath.',
         needsModels: 'No models loaded. Refresh to try again.', cancelled: 'Sign-in cancelled.', open: 'Open sign-in page',
-        models: 'Models', context: 'Context', load: 'Load', quota: 'Quota', account: 'Account', accountUnknown: 'Not reported', quotaUnavailable: 'Daily quota could not be loaded. Try Refresh.', cliQuota: 'Remaining daily allowance / total daily allowance; internal quota units, not tokens. Standard and Max share the same allowance.', output: 'Output limit', maxContext: 'MAX context',
-        spent: 'Spent', spentTitle: 'Daily quota used / total across every quota the CLI reports; internal quota units, not tokens', resets: 'Resets',
+        models: 'Models', context: 'Context', load: 'Load', account: 'Account', accountUnknown: 'Not reported', quotaUnavailable: 'Daily quota could not be loaded. Try Refresh.', output: 'Output limit', maxContext: 'MAX context',
+        remaining: 'Remaining', remainingTitle: 'Remaining daily quota', resets: 'Resets',
         reasoning: 'Reasoning', defaultEffort: 'CLI default', notReported: 'Not reported', uninspected: 'Not inspected',
         noControl: 'No effort selector', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Xhigh', max: 'Max',
         cliContext: 'CLI context window; not a configured DSH limit', cliMaxContext: 'Native MAX mode; select the “… Max” model to use it',
@@ -145,8 +145,8 @@ window.__ModuleLoader__.load({
         failed: '请求未完成，请检查 CLI 权益后重试。',
         missing: '未找到 TRAE CLI，请安装官方 CLI 或配置 cliPath。',
         needsModels: '尚未加载模型，请刷新重试。', cancelled: '登录已取消。', open: '打开登录页面',
-        models: 'Models', context: 'Context', load: 'Load', quota: 'Quota', account: 'Account', accountUnknown: '未提供', quotaUnavailable: '暂时无法读取每日额度，请刷新重试。', cliQuota: '每日剩余额度 / 每日总额度；单位为内部额度，不是 tokens。普通版与 Max 共用此额度。', output: '输出上限', maxContext: 'MAX 上下文',
-        spent: 'Spent', spentTitle: 'CLI 报告的各项每日额度合计：已用 / 总量；单位为内部额度，不是 tokens', resets: '重置时间',
+        models: 'Models', context: 'Context', load: 'Load', account: 'Account', accountUnknown: '未提供', quotaUnavailable: '暂时无法读取每日额度，请刷新重试。', output: '输出上限', maxContext: 'MAX 上下文',
+        remaining: '剩余额度', remainingTitle: '每日剩余额度', resets: '重置时间',
         reasoning: '推理', defaultEffort: 'CLI 默认', notReported: '未提供', uninspected: '未读取',
         noControl: '无推理强度选项', low: '低', medium: '中', high: '高', xhigh: '超高', max: '最大',
         cliContext: 'CLI 上下文窗口，不代表 DSH 已配置的限制', cliMaxContext: '原生 MAX 模式；选择对应的“… Max”模型即可使用',
@@ -184,12 +184,23 @@ window.__ModuleLoader__.load({
 .tp-models{margin-top:24px}
 .tp-model-heading{display:flex;align-items:center;gap:8px;margin:0 0 12px;font-size:13px;line-height:20px;font-weight:600}
 .tp-count{font-weight:400;font-size:12px;color:var(--tp-muted);font-variant-numeric:tabular-nums}
-.tp-columns,.tp-model-summary{display:grid;grid-template-columns:minmax(0,1fr) 78px 72px 110px 12px;align-items:center;gap:12px}
+.tp-columns,.tp-model-summary{display:grid;grid-template-columns:minmax(0,1fr) 78px 72px 12px;align-items:center;gap:12px}
 .tp-facts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin:16px 0 0}
-.tp-fact{min-width:0;margin:0;padding:10px 12px;border:1px solid var(--tp-border);border-radius:var(--dsw-radius-md,12px);background:var(--tp-surface)}
+.tp-fact{position:relative;min-width:0;margin:0;padding:10px 12px;border:1px solid var(--tp-border);border-radius:var(--dsw-radius-md,12px);background:var(--tp-surface)}
 .tp-fact dt{margin:0;color:var(--tp-muted);font-size:12px;line-height:18px}
 .tp-fact dd{margin:2px 0 0;color:var(--tp-ink);font-size:14px;line-height:20px;font-weight:500;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
 .tp-note{margin:8px 0 0;color:var(--tp-secondary);font-size:12px;line-height:18px;overflow-wrap:anywhere}
+.tp-fact[data-pop]{cursor:default;transition:background-color 125ms ease,border-color 125ms ease}
+.tp-fact[data-pop]:focus-visible{outline:2px solid var(--tp-focus);outline-offset:2px}
+.tp-pop{position:absolute;z-index:20;top:100%;left:-1px;width:calc(100% + 2px);padding-top:6px;opacity:0;visibility:hidden;transform:translateY(-4px);transition:opacity 125ms ease-out,transform 125ms ease-out,visibility 125ms;pointer-events:none}
+.tp-pop-in{max-height:min(320px,60vh);overflow-y:auto;padding:10px 12px;border:1px solid var(--tp-border);border-radius:var(--dsw-radius-md,12px);background:var(--dsw-specific-menu,var(--tp-surface));box-shadow:var(--dsh-elevation-prominent,0 8px 24px rgba(0,0,0,.12));color:var(--tp-secondary);font-size:12px;line-height:18px}
+.tp-pop-title{margin:0;color:var(--tp-ink);font-weight:600}
+.tp-pop-reset{margin:2px 0 0;color:var(--tp-muted)}
+.tp-pop-rows{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 16px;margin:8px 0 0}
+.tp-pop-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tp-pop-value{color:var(--tp-ink);font-variant-numeric:tabular-nums;white-space:nowrap}
+@media (hover:hover){.tp-fact[data-pop]:hover{background:var(--tp-hover);border-color:color-mix(in srgb,var(--tp-ink) 38%,var(--tp-surface))}.tp-fact[data-pop]:hover .tp-pop{opacity:1;visibility:visible;transform:none;pointer-events:auto}}
+.tp-fact[data-pop]:focus-within .tp-pop{opacity:1;visibility:visible;transform:none;pointer-events:auto}
 .tp-columns{padding:0 12px 8px;color:var(--tp-muted);font-size:12px;line-height:18px}
 .tp-columns>span:not(:first-child){text-align:right}
 .tp-model{margin-top:8px;border:1px solid var(--tp-border);border-radius:var(--dsw-radius-md,12px);background:var(--tp-surface)}
@@ -212,9 +223,9 @@ window.__ModuleLoader__.load({
 .tp-model-details dd{margin:0;color:var(--tp-secondary);overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
 .tp [data-spin="true"] svg{animation:tp-spin .8s linear infinite}
 .tp-sr{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
-@container (max-width:480px){.tp-facts,.tp-skeleton{grid-template-columns:minmax(0,1fr)}.tp-columns,.tp-model-summary{grid-template-columns:minmax(0,1fr) 48px 48px 76px 10px;gap:6px}.tp-model-summary{padding:10px 8px}.tp-model-number{font-size:11px}.tp-model-details{grid-template-columns:92px minmax(0,1fr)}.tp-status{max-width:120px}.tp-title{font-size:15px}}
+@container (max-width:480px){.tp-facts,.tp-skeleton{grid-template-columns:minmax(0,1fr)}.tp-columns,.tp-model-summary{grid-template-columns:minmax(0,1fr) 48px 48px 10px;gap:6px}.tp-model-summary{padding:10px 8px}.tp-model-number{font-size:11px}.tp-model-details{grid-template-columns:92px minmax(0,1fr)}.tp-status{max-width:120px}.tp-title{font-size:15px}}
 @keyframes tp-spin{to{transform:rotate(360deg)}}
-@media (prefers-reduced-motion:reduce){.tp [data-spin="true"] svg{animation:none}}
+@media (prefers-reduced-motion:reduce){.tp [data-spin="true"] svg{animation:none}.tp-pop,.tp-fact[data-pop]{transition:none}}
 `;
     // Exact path geometry from the official TRAE website; monochrome for host themes.
     const TRAE_LOGO_PATH = 'M48 34.6418H6.85659V27.7881H0V0.358215H48V34.6418ZM6.85659 27.7881H41.1434V7.21481H6.85659V27.7881ZM24.0016 17.3969L19.1532 22.245L14.3052 17.3969L19.1532 12.5485L24.0016 17.3969ZM37.7151 17.3939L32.8667 22.242L28.0186 17.3939L32.8667 12.5455L37.7151 17.3939Z';
@@ -290,9 +301,16 @@ window.__ModuleLoader__.load({
           || quota.remaining < 0 || quota.limit <= 0 || quota.remaining > quota.limit) return '-';
       return `${quotaNumber(quota.remaining)} / ${quotaNumber(quota.limit)}`;
     }
-    function formatSpent(quota) {
-      const used = quota.limit - quota.remaining;
-      return `${quotaNumber(used)} / ${quotaNumber(quota.limit)} (${Math.round(used / quota.limit * 100)}%)`;
+    function formatRemaining(quota) {
+      return `${quotaNumber(quota.remaining)} / ${quotaNumber(quota.limit)} (${Math.round(quota.remaining / quota.limit * 100)}%)`;
+    }
+    function quotaBreakdown({ models, reset, t }) {
+      const rows = models.filter(model => model.dailyQuota);
+      return h(React.Fragment, null,
+        h('p', { className: 'tp-pop-title' }, t('remainingTitle')),
+        reset ? h('p', { className: 'tp-pop-reset' }, reset) : null,
+        rows.length ? h('div', { className: 'tp-pop-rows' }, rows.map(model => h(React.Fragment, { key: model.id },
+          h('span', { className: 'tp-pop-name', title: model.name }, model.name), h('span', { className: 'tp-pop-value' }, formatQuota(model.dailyQuota))))) : null);
     }
     function ModelList({ models, t }) {
       const field = (label, value, title) => [h('dt', { key: `${label}-label`, title }, label), h('dd', { key: `${label}-value` }, value)];
@@ -304,13 +322,12 @@ window.__ModuleLoader__.load({
       };
       return h('div', { className: 'tp-models' },
         h('h3', { className: 'tp-model-heading' }, t('models'), h('span', { className: 'tp-count' }, models.length)),
-        h('div', { className: 'tp-columns', 'aria-hidden': 'true' }, h('span', null, t('models')), h('span', null, t('context')), h('span', null, t('load')), h('span', { title: t('cliQuota') }, t('quota')), h('span', null)),
+        h('div', { className: 'tp-columns', 'aria-hidden': 'true' }, h('span', null, t('models')), h('span', null, t('context')), h('span', null, t('load')), h('span', null)),
         models.map(model => h('details', { className: 'tp-model', key: model.id },
           h('summary', { className: 'tp-model-summary' },
             h('span', { className: 'tp-model-name' }, model.name, model.supportsImages === true ? h('span', { className: 'tp-badge' }, t('imageBadge')) : null),
             h('span', { className: 'tp-model-number', title: t('cliContext') }, h('span', { className: 'tp-sr' }, `${t('context')}: `), formatTokens(model.contextWindow)),
             loadValue(model),
-            h('span', { className: 'tp-model-number', title: t('cliQuota') }, h('span', { className: 'tp-sr' }, `${t('quota')}: `), formatQuota(model.dailyQuota)),
             h('span', { className: 'tp-chevron' }, icon('chevron', 12))),
           h('dl', { className: 'tp-model-details' },
             field(t('context'), model.contextWindow ? `${model.contextWindow.toLocaleString()} tokens` : t('notReported'), t('cliContext')),
@@ -328,6 +345,7 @@ window.__ModuleLoader__.load({
       const mounted = React.useRef(false);
       const current = React.useRef();
       const ownedAttempt = React.useRef();
+      const popId = React.useId();
       const call = React.useCallback(async (action, payload = {}) => {
         const result = action === 'cancel' ? await remote.cancel(payload.attemptId) : await remote[action]();
         if (!result.ok) {
@@ -386,10 +404,10 @@ window.__ModuleLoader__.load({
       const tone = !status ? (error ? 'bad' : undefined) : pending ? undefined : configured ? 'good' : 'bad';
       const statusLabel = !status ? t(error ? 'unavailableShort' : 'loading') : pending ? t('pending') : configured ? t('connected') : t('disconnected');
       const quota = configured && !pending ? status.quota : undefined;
-      const reset = quota?.reset && formatDate ? ` ${t('resets')} ${formatDate(quota.reset * 1000, { month: 'short', day: 'numeric', hour: 'numeric', minute: 'numeric' })}` : '';
+      const reset = quota?.reset && formatDate ? `${t('resets')} ${formatDate(quota.reset * 1000, { month: 'short', day: 'numeric', hour: 'numeric', minute: 'numeric' })}` : '';
       const facts = [
         ...(configured && !pending ? [{ key: 'account', label: t('account'), value: status.account ?? t('accountUnknown') }] : []),
-        ...(quota ? [{ key: 'spent', label: t('spent'), value: formatSpent(quota), title: reset ? `${t('spentTitle')} ·${reset}` : t('spentTitle') }] : []),
+        ...(quota ? [{ key: 'remaining', label: t('remaining'), value: formatRemaining(quota), pop: quotaBreakdown({ models, reset, t }) }] : []),
       ];
       return h('section', { className: 'tp', 'aria-label': t('title'), 'aria-busy': busy || (!status && !error) },
         h('style', null, css),
@@ -398,8 +416,10 @@ window.__ModuleLoader__.load({
           h('h2', { className: 'tp-title' }, t('title')),
           h('span', { className: 'tp-status', 'data-tone': tone, role: 'status', 'aria-live': 'polite' },
             pending ? h('span', { 'data-spin': 'true' }, icon('spinner', 13)) : h('span', { className: 'tp-dot', 'aria-hidden': 'true' }), statusLabel)),
-        facts.length ? h('dl', { className: 'tp-facts' }, facts.map(fact => h('div', { className: 'tp-fact', key: fact.key, title: fact.title },
-          h('dt', null, fact.label), h('dd', null, fact.value)))) : null,
+        facts.length ? h('dl', { className: 'tp-facts' }, facts.map(fact => h('div', { className: 'tp-fact', key: fact.key, 'data-pop': fact.pop ? '' : undefined,
+          tabIndex: fact.pop ? 0 : undefined, 'aria-describedby': fact.pop ? popId : undefined },
+          h('dt', null, fact.label), h('dd', null, fact.value,
+            fact.pop ? h('div', { className: 'tp-pop', role: 'tooltip', id: popId }, h('div', { className: 'tp-pop-in' }, fact.pop)) : null)))) : null,
         configured && !pending && status.quotaUnavailable ? h('p', { className: 'tp-note', role: 'status' }, t('quotaUnavailable')) : null,
         !status && !error ? h('div', { className: 'tp-skeleton', role: 'status', 'aria-live': 'polite' }, h('span', { className: 'tp-sr' }, t('loading')), h('span', null)) : null,
         message ? h('div', { className: 'tp-msg', 'data-tone': message.tone, role: message.role || 'status', 'aria-live': 'polite' },

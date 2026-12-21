@@ -198,6 +198,9 @@ test('native execution surface is closed at the CLI: shell-capable code-mode too
 
 test('acp serve pins only accepted global overrides before the subcommand', () => {
   const args = acpServeArgs();
+  assert.ok(args.includes('default_permissions=":read-only"'));
+  assert.ok(args.includes('approval_policy="on-request"'));
+  assert.ok(!args.includes('--yolo') && !args.includes('--dangerously-bypass-approvals-and-sandbox'));
   // TRAE CLI 0.221.0 ignores `code_mode.*` session flags and announces that as visible agent text.
   assert.ok(!args.some(item => item.startsWith('code_mode.')));
   const overrides = args.flatMap((item, index) => (args[index - 1] === '-c' ? [index] : []));

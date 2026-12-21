@@ -7,7 +7,8 @@ import vm from 'node:vm';
 const root = resolve(import.meta.dirname, '..');
 const source = readFileSync(resolve(root, 'client.js'), 'utf8');
 // Pure formatting/locale tests only. This does not emulate React/DOM or verify rendering.
-const helpers = vm.runInNewContext(`${source.slice(source.indexOf('    function formatTokens('), source.indexOf('    function ModelList('))}\n({ formatTokens, loadGroup, modelReasoning, formatQuota, formatSpent, combineUsageMetrics, formatCompactTokens, formatExactTokens, formatUsagePercent })`);
+// A stub createElement lets the pure render helpers run without React.
+const helpers = vm.runInNewContext(`const React = { Fragment: 'fragment' }; const h = (type, props, ...children) => ({ type, props, children });\n${source.slice(source.indexOf('    function formatTokens('), source.indexOf('    function ModelList('))}\n({ formatTokens, loadGroup, modelReasoning, formatQuota, formatRemaining, quotaBreakdown, combineUsageMetrics, formatCompactTokens, formatExactTokens, formatUsagePercent })`);
 const dictionaries = vm.runInNewContext(`${source.slice(source.indexOf('    const dictionaries = '), source.indexOf('    const css = '))}\ndictionaries`);
 
 test('TRAE uses the official monochrome symbol and neutral theme surfaces', () => {
@@ -33,7 +34,7 @@ test('all visible TRAE naming and compact metadata labels are localized', () => 
     assert.equal(dictionaries[lang].title, 'TRAE');
     const used = [...source.matchAll(/\bt\('([^']+)'\)/gu)].map(match => match[1]);
     for (const key of used) assert.ok(dictionaries[lang][key], `Missing ${lang} label: ${key}`);
-    for (const key of ['login', 'switchAccount', 'cancel', 'refresh', 'retry', 'connected', 'disconnected', 'pending', 'unavailable', 'models', 'context', 'load', 'output', 'maxContext', 'reasoning', 'defaultEffort', 'signOut', 'spent', 'spentTitle', 'resets']) {
+    for (const key of ['login', 'switchAccount', 'cancel', 'refresh', 'retry', 'connected', 'disconnected', 'pending', 'unavailable', 'models', 'context', 'load', 'output', 'maxContext', 'reasoning', 'defaultEffort', 'signOut', 'remaining', 'remainingTitle', 'resets']) {
       assert.ok(dictionaries[lang][key]);
     }
     assert.equal(dictionaries[lang].refresh, lang === 'en' ? 'Refresh' : '刷新');
@@ -72,7 +73,7 @@ test('frames use the host settings-card tokens; load is a coloured number, statu
   assert.match(source, /\.tp-status\[data-tone\]\{[^}]*border-color:color-mix\(in srgb,var\(--tp-tone\) 45%/u);
   // No limits disclosure, no icon-only refresh.
   assert.doesNotMatch(source, /tp-limits|limitsText|data-kind': 'icon'|data-kind="icon"/u);
-  assert.match(source, /grid-template-columns:minmax\(0,1fr\) 48px 48px 76px 10px;gap:6px/u);
+  assert.match(source, /grid-template-columns:minmax\(0,1fr\) 48px 48px 10px;gap:6px/u);
 });
 
 test('CLI reasoning display separates uninspected from no effort control', () => {
@@ -115,7 +116,7 @@ test('daily quota formatting distinguishes zero remaining from no daily allowanc
   for (const value of [undefined, {}, { remaining: -1, limit: 80 }, { remaining: 81, limit: 80 }, { remaining: 0, limit: 0 }]) {
     assert.equal(helpers.formatQuota(value), '-');
   }
-  for (const lang of ['en', 'zh']) for (const key of ['models', 'context', 'load', 'quota', 'account']) {
+  for (const lang of ['en', 'zh']) for (const key of ['models', 'context', 'load', 'account']) {
     assert.equal(dictionaries[lang][key], key[0].toUpperCase() + key.slice(1));
   }
   assert.match(source, /formatQuota\(model.dailyQuota\)/u);
@@ -123,16 +124,48 @@ test('daily quota formatting distinguishes zero remaining from no daily allowanc
 });
 
 test('account renders as a labelled block in the same style as the Cursor card', () => {
-  assert.match(source, /h\('dl', \{ className: 'tp-facts' \}, facts\.map\(fact => h\('div', \{ className: 'tp-fact', key: fact\.key, title: fact\.title \},\s*h\('dt', null, fact\.label\), h\('dd', null, fact\.value\)\)\)\)/u);
-  assert.match(source, /\{ key: 'spent', label: t\('spent'\), value: formatSpent\(quota\)/u);
+  assert.match(source, /h\('dl', \{ className: 'tp-facts' \}, facts\.map\(fact => h\('div', \{ className: 'tp-fact', key: fact\.key, 'data-pop': fact\.pop \? '' : undefined,\s*tabIndex: fact\.pop \? 0 : undefined, 'aria-describedby': fact\.pop \? popId : undefined \},\s*h\('dt', null, fact\.label\), h\('dd', null, fact\.value,/u);
+  assert.match(source, /\{ key: 'remaining', label: t\('remaining'\), value: formatRemaining\(quota\), pop: quotaBreakdown\(\{ models, reset, t \}\) \}/u);
   assert.doesNotMatch(source, /tp-account|`\$\{t\('account'\)\}: /u);
   assert.match(source, /\.tp-facts\{display:grid;grid-template-columns:repeat\(2,minmax\(0,1fr\)\);gap:8px;margin:16px 0 0\}/u);
   assert.match(source, /\.tp-fact\{[^}]*border:1px solid var\(--tp-border\);border-radius:var\(--dsw-radius-md,12px\)/u);
 });
-test('spent block totals every reported daily quota pool', () => {
-  assert.equal(helpers.formatSpent({ remaining: 247.0235, limit: 356 }), '108.98 / 356 (31%)');
-  assert.equal(helpers.formatSpent({ remaining: 80, limit: 80 }), '0 / 80 (0%)');
-  assert.equal(helpers.formatSpent({ remaining: 0, limit: 58 }), '58 / 58 (100%)');
+test('remaining block totals every reported daily quota pool', () => {
+  assert.equal(helpers.formatRemaining({ remaining: 247.0235, limit: 356 }), '247.02 / 356 (69%)');
+  assert.equal(helpers.formatRemaining({ remaining: 80, limit: 80 }), '80 / 80 (100%)');
+  assert.equal(helpers.formatRemaining({ remaining: 0, limit: 58 }), '0 / 58 (0%)');
+});
+
+test('the model table has no quota column', () => {
+  assert.doesNotMatch(source, /t\('quota'\)|t\('cliQuota'\)|t\('spent'\)|t\('spentTitle'\)/u);
+  assert.match(source, /grid-template-columns:minmax\(0,1fr\) 78px 72px 12px;align-items:center;gap:12px/u);
+  assert.match(source, /h\('span', null, t\('load'\)\), h\('span', null\)\),\s*models\.map\(model => h\('details'/u);
+});
+
+test('hover breakdown lists only models that have a daily quota limit', () => {
+  const t = key => dictionaries.en[key];
+  const models = [
+    { id: 'a', name: 'Model A', dailyQuota: { remaining: 74.16666, limit: 80 } },
+    { id: 'b', name: 'Model B' },
+    { id: 'c', name: 'Model C', dailyQuota: { remaining: 0, limit: 58 } },
+  ];
+  // Objects come from another vm context, so compare plain data.
+  const plain = value => JSON.parse(JSON.stringify(value));
+  const [title, reset, rows] = plain(helpers.quotaBreakdown({ models, reset: 'Resets Dec 19, 08:00', t })).children;
+  assert.deepEqual(title, { type: 'p', props: { className: 'tp-pop-title' }, children: ['Remaining daily quota'] });
+  assert.deepEqual(reset, { type: 'p', props: { className: 'tp-pop-reset' }, children: ['Resets Dec 19, 08:00'] });
+  assert.deepEqual(rows.children[0].map(row => [row.children[0].children[0], row.children[1].children[0]]), [['Model A', '74.17 / 80'], ['Model C', '0 / 58']]);
+  // Without a reset time or a limited model, only the heading remains.
+  const bare = plain(helpers.quotaBreakdown({ models: [{ id: 'b', name: 'Model B' }], reset: '', t })).children;
+  assert.deepEqual(bare.map(node => node?.props?.className), ['tp-pop-title', undefined, undefined]);
+});
+
+test('the remaining block reveals its breakdown on hover or focus', () => {
+  assert.match(source, /h\('div', \{ className: 'tp-pop', role: 'tooltip', id: popId \}, h\('div', \{ className: 'tp-pop-in' \}, fact\.pop\)\)/u);
+  assert.match(source, /@media \(hover:hover\)\{\.tp-fact\[data-pop\]:hover\{[^}]*\}\.tp-fact\[data-pop\]:hover \.tp-pop\{opacity:1;visibility:visible;transform:none;pointer-events:auto\}\}/u);
+  assert.match(source, /\.tp-fact\[data-pop\]:focus-within \.tp-pop\{opacity:1;visibility:visible;transform:none;pointer-events:auto\}/u);
+  assert.match(source, /\.tp-pop\{position:absolute;z-index:20;top:100%;[^}]*padding-top:6px;[^}]*pointer-events:none\}/u);
+  assert.doesNotMatch(source, /title: fact\.title/u);
 });
 
 test('combined usage merges standard tokenUsage with withheld TRAE totals', () => {
