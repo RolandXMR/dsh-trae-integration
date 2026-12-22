@@ -14,7 +14,7 @@
     "modelCacheMs": "Model catalog cache duration in milliseconds",
     "maxFrameBytes": "Maximum protocol frame/event buffer bytes",
     "maxParkedRuns": "Maximum simultaneous parked sessions",
-    "auxiliaryProvider": "Optional provider for bounded title calls, and for compaction instead of native TRAE compaction; set together with auxiliaryModel",
-    "auxiliaryModel": "Optional model for bounded title calls and compaction (overrides native TRAE compaction); set together with auxiliaryProvider"
+    "auxiliaryProvider": "Optional provider for bounded title calls, Timeline reports, and compaction instead of native TRAE compaction; set together with auxiliaryModel",
+    "auxiliaryModel": "Optional model for bounded title calls, Timeline reports and compaction (overrides native TRAE compaction); set together with auxiliaryProvider"
   }
 }

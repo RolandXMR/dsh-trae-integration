@@ -7,7 +7,7 @@
   "repository": { "type": "git", "url": "https://github.com/RolandXMR/dsh-trae-integration.git" },
   "engines": { "node": ">=22" },
   "exports": { ".": "./src/index.js", "./client": "./client.js", "./locale/*.json": "./locale/*.json", "./icon": "./icon.svg" },
-  "files": ["src", "client.js", "locale", "icon.svg", "cordis.patch.yml", "scripts/login.js", "README.md", "LICENSE"],
+  "files": ["src", "client.js", "locale", "icon.svg", "cordis.patch.yml", "scripts/login.js", "scripts/context-live.js", "README.md", "LICENSE"],
   "dsh": { "bundle": { "patch": "./cordis.patch.yml" }, "client": { "platform": "web", "inject": ["@deepseek-ai/dsh-client-connection", "@deepseek-ai/dsh-api-remotes", "@deepseek-ai/dsh-client-locale", "@deepseek-ai/dsh-client-ui-conversation", "@deepseek-ai/dsh-client-ui-settings", "@deepseek-ai/dsh-client-ui-settings-models"] } },
   "peerDependencies": {
     "@deepseek-ai/cordis": ">=4.1.0 <5",
